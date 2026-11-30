@@ -168,6 +168,8 @@ SONGBOOK, CHORDPRO IMPORTER, RECORDER, SOUNDFONTS & DAW MIDI
                            switch between `Wait-for-Me` and `Tempo` (50%-125%),
                            or click `+ Import` to import `.cho`/`.chopro`/`.txt`
                            chord sheets (all lyrics are automatically stripped).
+  * `Groove` (`b`)       : Cycle live accompaniment (`Off`, `Pop Strum`, `Ballad Arp`,
+                           `Classic Arp`) in both Free Play (`<` / `>` adjusts BPM) and Songs!
   * `Rec` (`r`)          : Record your own chord progressions to `songs/my_take_NNN.json`.
   * `SF2` (`u`)          : Hot-swap custom `.sf2` SoundFont banks live with zero clicks!
                            Drop `.sf2` files in `assets/soundfonts/` or click `+ Load .sf2...`.
@@ -182,6 +184,7 @@ KEYBOARD SHORTCUTS SUMMARY
   * `[` / `]`  : Change musical key (C through B)
   * `-` / `+`  : Adjust master volume in 5% steps (`v` toggles Hand-Y volume)
   * `t` / `k`  : Switch `Chords <-> Theremin` / toggle `Scale-Snap <-> Glide`
+  * `b` / `,`/`.` : Cycle Groove (`Off / Pop Strum / Ballad Arp / Classic Arp`) / Free Play BPM
   * `s` / `r`  : Open Songbook drawer / Start or stop Chord Recorder
   * `u`        : Open custom `.sf2` SoundFont hot-swap menu
   * `o` / `a`  : Cycle external DAW MIDI port / Toggle built-in Synth Audio

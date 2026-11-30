@@ -45,7 +45,7 @@ class FakeOscSender:
 
 
 class HarmonyAndOscTests(unittest.TestCase):
-    def test_all_twelve_keys_and_cyclic_stepping(self) -> None:
+    def test_all_twelve_keys_tight_register_and_cyclic_stepping(self) -> None:
         self.assertEqual(len(MUSICAL_KEYS), 12)
         for idx, key_name in enumerate(MUSICAL_KEYS):
             self.assertEqual(parse_key_index(key_name), idx)
@@ -56,11 +56,11 @@ class HarmonyAndOscTests(unittest.TestCase):
                 voicing="Root",
                 octave_shift=0,
             )
-            # Root triad + bass: (48+idx, 60+idx, 64+idx, 67+idx)
-            self.assertEqual(
-                voiced.midi_notes,
-                (48 + idx, 60 + idx, 64 + idx, 67 + idx),
-            )
+            # Bass stays in C3..B3 (48..59) and upper voices wrap cleanly into C4..C5 (60..72)
+            self.assertEqual(voiced.midi_notes[0], 48 + idx)
+            self.assertTrue(all(60 <= n <= 72 for n in voiced.upper_notes))
+            expected_pcs = {(idx + iv) % 12 for iv in (0, 4, 7)}
+            self.assertEqual({n % 12 for n in voiced.upper_notes}, expected_pcs)
 
         # Enharmonic aliases and wraparound '[' / ']' stepping
         self.assertEqual(parse_key_index("Db"), parse_key_index("C#"))
@@ -81,7 +81,7 @@ class HarmonyAndOscTests(unittest.TestCase):
         self.assertEqual(c_maj.midi_notes, (48, 60, 64, 67))
         self.assertEqual(c_min.midi_notes, (48, 60, 63, 67))
 
-        # 1st Inversion: root moved +12 semitones, 3rd placed in the bass!
+        # Explicit 1st Inversion: root moved +12 semitones, 3rd placed in the bass!
         # Phase 4 gate case: Key=C, III -> Major 1st Inv (-8ve) => E/G# (-8ve) = (44, 56, 59, 64)
         iii_inv_low = build_voiced_chord(
             key_index=c_idx,
@@ -107,7 +107,7 @@ class HarmonyAndOscTests(unittest.TestCase):
             iii_inv_low.midi_notes,
         )
 
-        # Maj7 vs Min7
+        # Maj7 vs Min7 (wrapped into tight C4..C5 register!)
         c_maj7 = build_voiced_chord(
             key_index=c_idx, degree="I", quality="Major", voicing="7th"
         )
@@ -116,19 +116,19 @@ class HarmonyAndOscTests(unittest.TestCase):
         )
         self.assertEqual(c_maj7.midi_notes, (48, 60, 64, 67, 71))
         self.assertEqual(c_maj7.subtitle, "Maj7")
-        self.assertEqual(a_min7.midi_notes, (57, 69, 72, 76, 79))
+        self.assertEqual(a_min7.midi_notes, (57, 60, 64, 67, 69))
         self.assertEqual(a_min7.subtitle, "Min7")
 
-        # Dom7 vs Dim7
+        # Dom7 vs Dim7 (wrapped into tight C4..C5 register!)
         g_dom7 = build_voiced_chord(
             key_index=c_idx, degree="V", quality="Major", voicing="Dom7/Dim7"
         )
         b_dim7 = build_voiced_chord(
             key_index=c_idx, degree="VII", quality="Minor", voicing="Dom7/Dim7"
         )
-        self.assertEqual(g_dom7.midi_notes, (55, 67, 71, 74, 77))
+        self.assertEqual(g_dom7.midi_notes, (55, 62, 65, 67, 71))
         self.assertEqual(g_dom7.subtitle, "Dom7")
-        self.assertEqual(b_dim7.midi_notes, (59, 71, 74, 77, 80))
+        self.assertEqual(b_dim7.midi_notes, (59, 62, 65, 68, 71))
         self.assertEqual(b_dim7.subtitle, "Dim7")
 
         # All 12 keys x all 7 degrees x all voicings stay within valid MIDI 36..83
@@ -145,6 +145,49 @@ class HarmonyAndOscTests(unittest.TestCase):
                                 octave_shift=oct_s,
                             )
                             self.assertTrue(all(36 <= n <= 83 for n in vc.midi_notes))
+                            if voic != "1st Inv":
+                                lo = 60 + oct_s * 12
+                                hi = 72 + oct_s * 12
+                                self.assertTrue(all(lo <= u <= hi for u in vc.upper_notes))
+
+    def test_smooth_voice_leading_across_progressions_and_slash_bass(self) -> None:
+        # 1. Avril Lavigne "Complicated" (Dm -> Bb -> F -> C in Key of F):
+        #    Upper voices stay in 60..72 and move <= 4 semitones total per chord change!
+        f_idx = parse_key_index("F")
+        prog_f = (("VI", "Minor"), ("IV", "Major"), ("I", "Major"), ("V", "Major"))
+        prev_up: tuple[int, ...] | None = None
+        uppers_f: list[tuple[int, ...]] = []
+        for deg, qual in prog_f:
+            vc = build_voiced_chord(
+                key_index=f_idx,
+                degree=deg,  # type: ignore[arg-type]
+                quality=qual,  # type: ignore[arg-type]
+                voicing="Root",
+                prev_upper_notes=prev_up,
+            )
+            self.assertTrue(all(60 <= u <= 72 for u in vc.upper_notes))
+            if prev_up is not None:
+                dist = sum(abs(a - b) for a, b in zip(vc.upper_notes, prev_up))
+                self.assertLessEqual(dist, 4, f"Unexpected octave jump: {prev_up} -> {vc.upper_notes}")
+            prev_up = vc.upper_notes
+            uppers_f.append(vc.upper_notes)
+        # Dm (62, 65, 69) -> Bb (62, 65, 70) holds 2 common tones!
+        self.assertEqual(uppers_f[0], (62, 65, 69))
+        self.assertEqual(uppers_f[1], (62, 65, 70))
+
+        # 2. Pachelbel Canon in D with explicit slash bass (D -> A/C# -> Bm -> F#m/A -> G -> D/F#)
+        d_idx = parse_key_index("D")
+        a_slash_cs = build_voiced_chord(
+            key_index=d_idx,
+            degree="V",
+            quality="Major",
+            voicing="Root",
+            prev_upper_notes=(62, 66, 69),
+            slash_bass_pc=parse_key_index("C#"),
+        )
+        self.assertEqual(a_slash_cs.chord_symbol, "A/C#")
+        self.assertEqual(a_slash_cs.midi_notes[0], 49)  # C#3 in bass!
+        self.assertEqual(a_slash_cs.upper_notes, (61, 64, 69))
 
     def test_mute_returns_empty_midi_tuple(self) -> None:
         muted = build_voiced_chord(
@@ -321,7 +364,7 @@ class HarmonyAndOscTests(unittest.TestCase):
             )
 
     def test_one_hand_mode_and_missing_right_hand_volume_recovery(self) -> None:
-        stab = GestureStabilizer(debounce_frames=3, grace_period_ms=120.0, ema_alpha=0.5)
+        stab = GestureStabilizer(grace_period_ms=120.0, ema_alpha=0.5, aspect_ratio=ASPECT)
         left_i = classify_left_hand(
             build_synthetic_hand(index=True, tilt_deg=10.0), aspect_ratio=ASPECT
         )
@@ -333,22 +376,35 @@ class HarmonyAndOscTests(unittest.TestCase):
         )
 
         # Drive volume low with right hand near bottom of screen -> clamped cleanly to forgiving 0.35 floor
-        for t in (0.0, 33.0, 66.0):
+        for t in (0.0, 50.0, 110.0):
             s = stab.update(left_i, quiet_right, now_ms=t)
         self.assertGreaterEqual(s.volume, 0.35)
         self.assertLessEqual(s.volume, 0.42)
         self.assertEqual(s.voicing, "1st Inv")
 
-        # Toggle 1-Hand Mode -> immediate audible fallback (0.80) + Root triad
-        s_one = stab.update(left_i, quiet_right, now_ms=100.0, left_hand_only=True)
+        # Toggle 1-Hand Mode -> immediate audible fallback (0.75) + Root triad
+        s_one = stab.update(left_i, quiet_right, now_ms=140.0, left_hand_only=True)
         self.assertAlmostEqual(s_one.volume, DEFAULT_FIXED_VOLUME)
         self.assertAlmostEqual(s_one.filter_cutoff, DEFAULT_FIXED_FILTER)
 
-        # In 2-Hand Mode, if right hand leaves frame past grace window, volume glides back up toward 0.80
-        _ = stab.update(left_i, quiet_right, now_ms=130.0, left_hand_only=False)
-        for t in (300.0, 340.0, 380.0, 420.0):
+        # In 2-Hand Mode, if right hand leaves frame past grace window, volume glides back up toward 0.75
+        _ = stab.update(left_i, quiet_right, now_ms=160.0, left_hand_only=False)
+        for t in (300.0, 340.0, 380.0, 420.0, 460.0):
             s_rec = stab.update(left_i, None, now_ms=t, left_hand_only=False)
         self.assertGreater(s_rec.volume, 0.70)
+
+        # Verify /synth/strum and /synth/arp_note OSC helpers + mute release arming
+        fake = FakeOscSender()
+        bridge = SynthOscBridge(sender=fake)
+        bridge.send_chord(())
+        fake.messages.clear()
+        self.assertTrue(bridge.send_strum(84, up_stroke=True))
+        self.assertEqual(fake.messages[-1], ("/synth/strum", [84, -1]))
+        self.assertTrue(bridge.send_arp_note(62, 76, 340, companion=True))
+        self.assertEqual(fake.messages[-1], ("/synth/arp_note", [62, 76, 340, 1]))
+        # Subsequent mute MUST emit /synth/chord [] to clear active arp/companion gates!
+        self.assertTrue(bridge.send_chord(()))
+        self.assertEqual(fake.messages[-1], ("/synth/chord", []))
 
 
 if __name__ == "__main__":

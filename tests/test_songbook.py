@@ -11,11 +11,18 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from tests.test_harmony import FakeOscSender  # noqa: E402
 from vision.gestures import StabilizedGestureState  # noqa: E402
+from vision.harmony import SynthOscBridge, parse_key_index  # noqa: E402
 from vision.songbook import (  # noqa: E402
+    WAIT_FOR_ME_HOLD_S,
     ChordRecorder,
+    GrooveEngine,
     PracticeSession,
+    cycle_groove_kind,
+    default_groove_for_bpm,
     discover_songs,
+    format_groove_hud_label,
     format_hand_cue,
     import_chordpro_text,
     parse_song_dict,
@@ -110,12 +117,16 @@ class SongbookTests(unittest.TestCase):
         self.assertEqual(snap0.step_index, 0)
         self.assertFalse(snap0.is_matching)
 
-        # Hold matching VI (Dm) across >= 250 ms -> advances automatically to step 1 (IV - Bb)!
-        s_mid = session.update(_state_for("VI", "Minor"), now_s=0.25)
-        self.assertTrue(s_mid.is_matching)
-        self.assertEqual(s_mid.step_index, 0)
+        # Universal 650 ms Wait-for-Me hold: still on step 0 at 450 ms, advances cleanly past 650 ms!
+        self.assertAlmostEqual(WAIT_FOR_ME_HOLD_S, 0.65)
+        s_mid1 = session.update(_state_for("VI", "Minor"), now_s=0.32)
+        s_mid2 = session.update(_state_for("VI", "Minor"), now_s=0.54)
+        self.assertTrue(s_mid1.is_matching)
+        self.assertTrue(s_mid2.is_matching)
+        self.assertEqual(s_mid2.step_index, 0)
+        self.assertGreater(s_mid2.progress, 0.50)
 
-        s_adv = session.update(_state_for("VI", "Minor"), now_s=0.40)
+        s_adv = session.update(_state_for("VI", "Minor"), now_s=0.78)
         self.assertEqual(s_adv.step_index, 1)
         self.assertEqual(s_adv.current_step.symbol, "Bb")
 
@@ -213,7 +224,101 @@ class SongbookTests(unittest.TestCase):
             assert saved is not None
             self.assertEqual(saved.id, "my_take_001")
             self.assertEqual([st.symbol for st in saved.steps], ["Dm", "Bb"])
+            self.assertEqual(saved.groove, "pop_strum")
             self.assertTrue((tmp_dir / "my_take_001.json").is_file())
+
+    def test_universal_groove_engine_and_smart_song_defaults(self) -> None:
+        songs = {s.id: s for s in discover_songs(REPO_ROOT / "songs")}
+        self.assertEqual(songs["01_complicated_tutorial"].groove, "pop_strum")
+        self.assertEqual(songs["03_when_youre_gone"].groove, "ballad_arp")
+        self.assertEqual(songs["09_canon_in_d"].groove, "classic_arp")
+        canon_steps = songs["09_canon_in_d"].steps
+        self.assertEqual(
+            [st.symbol for st in canon_steps],
+            ["D", "A/C#", "Bm", "F#m/A", "G", "D/F#", "G", "A"],
+        )
+        self.assertEqual(canon_steps[1].slash_bass_pc, parse_key_index("C#"))
+        self.assertEqual(canon_steps[3].slash_bass_pc, parse_key_index("A"))
+        self.assertEqual(canon_steps[5].slash_bass_pc, parse_key_index("F#"))
+
+        # Smart groove auto-assignment on ChordPro imports (<=78 BPM -> ballad_arp, >78 BPM -> pop_strum)
+        self.assertEqual(default_groove_for_bpm(72), "ballad_arp")
+        self.assertEqual(default_groove_for_bpm(92), "pop_strum")
+        with tempfile.TemporaryDirectory() as tmp:
+            slow_spec = import_chordpro_text(
+                "{title: Slow Ballad}\n{tempo: 70}\n[C] [Am] [F] [G]",
+                songs_dir=Path(tmp),
+            )
+            fast_spec = import_chordpro_text(
+                "{title: Upbeat Acoustic}\n{tempo: 98}\n[G] [D] [Em] [C]",
+                songs_dir=Path(tmp),
+            )
+            self.assertEqual(slow_spec.groove, "ballad_arp")
+            self.assertEqual(fast_spec.groove, "pop_strum")
+
+        # Cycle order: off -> pop_strum -> ballad_arp -> classic_arp -> off
+        g = cycle_groove_kind("off")
+        self.assertEqual(g, "pop_strum")
+        self.assertEqual(format_groove_hud_label(g), "Groove: Pop Strum")
+        self.assertEqual(cycle_groove_kind("classic_arp"), "off")
+
+        # Exercise GrooveEngine across Free Play & Canon in D companion motif + clean mute stop
+        fake = FakeOscSender()
+        bridge = SynthOscBridge(sender=fake)
+        ge = GrooveEngine()
+        chord_d = (50, 62, 66, 69)
+
+        # 1. Pop Strum: sends initial chord then Down/Up /synth/strum accents across a bar
+        for i in range(25):
+            ge.tick(
+                midi_notes=chord_d,
+                mode="pop_strum",
+                bpm=120,
+                now_s=i * 0.10,
+                osc_bridge=bridge,
+            )
+        strum_msgs = [m for m in fake.messages if m[0] == "/synth/strum"]
+        self.assertGreaterEqual(len(strum_msgs), 5)
+        directions = {m[1][1] for m in strum_msgs}  # type: ignore[index]
+        self.assertEqual(directions, {1, -1})
+
+        # 2. Ballad Arp: releases static block chord and steps bass -> 5th -> root -> 3rd
+        fake.messages.clear()
+        for i in range(6):
+            ge.tick(
+                midi_notes=(48, 60, 64, 67),
+                mode="ballad_arp",
+                bpm=100,
+                now_s=3.0 + i * 0.31,
+                osc_bridge=bridge,
+            )
+        arp_notes = [m[1][0] for m in fake.messages if m[0] == "/synth/arp_note"]  # type: ignore[index]
+        self.assertEqual(arp_notes[:4], [48, 67, 60, 64])
+
+        # 3. Classic Arp + Canon in D companion motif (Channel 2 flag = 1)
+        fake.messages.clear()
+        for i in range(4):
+            ge.tick(
+                midi_notes=chord_d,
+                mode="classic_arp",
+                bpm=72,
+                now_s=6.0 + i * 0.43,
+                osc_bridge=bridge,
+                canon_motif_step=0,
+                key_index=parse_key_index("D"),
+            )
+        companion_hits = [
+            m for m in fake.messages if m[0] == "/synth/arp_note" and m[1][3] == 1  # type: ignore[index]
+        ]
+        self.assertGreaterEqual(len(companion_hits), 1)
+        self.assertEqual(companion_hits[0][1][0], 78)  # F#5 public-domain Canon opening!  # type: ignore[index]
+
+        # 4. Mute stops immediately with /synth/chord [] and emits zero stray notes afterward
+        fake.messages.clear()
+        ge.tick(midi_notes=(), mode="classic_arp", bpm=72, now_s=8.0, osc_bridge=bridge)
+        self.assertEqual(fake.messages, [("/synth/chord", [])])
+        ge.tick(midi_notes=(), mode="classic_arp", bpm=72, now_s=8.5, osc_bridge=bridge)
+        self.assertEqual(fake.messages, [("/synth/chord", [])])
 
 
 if __name__ == "__main__":

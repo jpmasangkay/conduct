@@ -36,6 +36,7 @@ from vision.harmony import (  # noqa: E402
     DEGREE_SEMITONES,
     MUSICAL_KEYS,
     PRESET_NAMES,
+    SynthOscBridge,
     parse_key_index,
     verify_soundfont_header,
 )
@@ -47,11 +48,46 @@ MAX_CHORDPRO_LINES: int = 4096
 MAX_SONG_STEPS: int = 512
 MAX_DISCOVERED_SONGS: int = 128
 MAX_RECORDER_STEPS: int = 256
-WAIT_FOR_ME_HOLD_S: float = 0.25
+WAIT_FOR_ME_HOLD_S: float = 0.65
 MIN_RECORDED_HOLD_S: float = 0.28
 
 PracticeMode = Literal["Wait-for-Me", "Tempo"]
 TEMPO_SPEED_OPTIONS: tuple[float, ...] = (0.50, 0.75, 1.00, 1.25)
+
+GrooveKind = Literal["off", "pop_strum", "ballad_arp", "classic_arp"]
+GROOVE_ORDER: tuple[GrooveKind, ...] = (
+    "off",
+    "pop_strum",
+    "ballad_arp",
+    "classic_arp",
+)
+GROOVE_LABELS: dict[GrooveKind, str] = {
+    "off": "Off",
+    "pop_strum": "Pop Strum",
+    "ballad_arp": "Ballad Arp",
+    "classic_arp": "Classic Arp",
+}
+DEFAULT_FREE_PLAY_BPM: int = 82
+MIN_GROOVE_BPM: int = 40
+MAX_GROOVE_BPM: int = 220
+
+
+def default_groove_for_bpm(bpm: int) -> GrooveKind:
+    """Assign smart default groove (`ballad_arp` if `BPM <= 78`, else `pop_strum`)."""
+    return "ballad_arp" if bpm <= 78 else "pop_strum"
+
+
+def cycle_groove_kind(current: GrooveKind) -> GrooveKind:
+    """Cycle cleanly through `Off -> Pop Strum -> Ballad Arp -> Classic Arp`."""
+    try:
+        idx = GROOVE_ORDER.index(current)
+    except ValueError:
+        idx = 0
+    return GROOVE_ORDER[(idx + 1) % len(GROOVE_ORDER)]
+
+
+def format_groove_hud_label(mode: GrooveKind) -> str:
+    return f"Groove: {GROOVE_LABELS[mode]}"
 
 DEGREE_INT_TO_ROMAN: dict[int, ScaleDegree] = {
     1: "I",
@@ -109,6 +145,7 @@ _ALLOWED_SONG_KEYS: frozenset[str] = frozenset(
         "artist",
         "difficulty",
         "recommended_preset",
+        "groove",
         "key",
         "bpm",
         "beats_per_bar",
@@ -130,6 +167,7 @@ class SongStep:
     voicing: VoicingKind
     octave: int
     beats: float
+    slash_bass_pc: int | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +182,7 @@ class SongSpec:
     bpm: int
     beats_per_bar: int
     steps: tuple[SongStep, ...]
+    groove: GrooveKind = "pop_strum"
     source_path: Path | None = None
 
 
@@ -237,6 +276,23 @@ def parse_song_dict(
     if not isinstance(beats_bar_raw, int) or not (2 <= beats_bar_raw <= 12):
         raise ValueError(f"beats_per_bar {beats_bar_raw!r} out of bounds 2..=12.")
 
+    bpm_int = int(bpm_raw)
+    groove_raw = raw.get("groove")
+    if groove_raw is None:
+        song_groove: GrooveKind = default_groove_for_bpm(bpm_int)
+    else:
+        g_clean = str(groove_raw).strip().lower()
+        if g_clean == "off":
+            song_groove = "off"
+        elif g_clean == "pop_strum":
+            song_groove = "pop_strum"
+        elif g_clean == "ballad_arp":
+            song_groove = "ballad_arp"
+        elif g_clean == "classic_arp":
+            song_groove = "classic_arp"
+        else:
+            raise ValueError(f"Unsupported song groove {groove_raw!r}.")
+
     raw_steps = raw.get("steps")
     if not isinstance(raw_steps, list) or not (1 <= len(raw_steps) <= MAX_SONG_STEPS):
         raise ValueError(f"Song 'steps' must contain 1..={MAX_SONG_STEPS} chord steps.")
@@ -283,6 +339,14 @@ def parse_song_dict(
         if not symbol:
             raise ValueError(f"Step {idx} requires non-empty chord symbol.")
 
+        slash_bass_pc: int | None = None
+        if "/" in symbol:
+            _, bass_part = symbol.split("/", 1)
+            try:
+                slash_bass_pc = parse_key_index(bass_part)
+            except ValueError:
+                slash_bass_pc = None
+
         steps.append(
             SongStep(
                 section=section,
@@ -293,6 +357,7 @@ def parse_song_dict(
                 voicing=voicing,
                 octave=octave,
                 beats=float(beats_val),
+                slash_bass_pc=slash_bass_pc,
             )
         )
 
@@ -305,9 +370,10 @@ def parse_song_dict(
         recommended_preset=rec_preset,
         key=canonical_key,
         key_index=key_index,
-        bpm=int(bpm_raw),
+        bpm=bpm_int,
         beats_per_bar=beats_bar_raw,
         steps=tuple(steps),
+        groove=song_groove,
         source_path=source_path,
     )
 
@@ -765,6 +831,7 @@ def import_chordpro_text(
         "artist": artist,
         "difficulty": "Easy",
         "recommended_preset": "Clean Guitar",
+        "groove": default_groove_for_bpm(bpm),
         "key": key_name,
         "bpm": bpm,
         "beats_per_bar": 4,
@@ -862,6 +929,7 @@ class ChordRecorder:
         key_name: str,
         preset_name: str,
         bpm: int = 84,
+        groove: GrooveKind | None = None,
         songs_dir: Path | None = None,
     ) -> SongSpec | None:
         if not self.recording:
@@ -901,12 +969,18 @@ class ChordRecorder:
                 }
             )
 
+        saved_groove: GrooveKind = (
+            groove
+            if (groove is not None and groove != "off")
+            else default_groove_for_bpm(bpm)
+        )
         payload: dict[str, object] = {
             "id": f"my_take_{take_num:03d}",
             "title": f"My Take #{take_num:03d}",
             "artist": "Conduct Live Recording",
             "difficulty": "Easy",
             "recommended_preset": preset_name if preset_name in PRESET_NAMES else "Warm Synth",
+            "groove": saved_groove,
             "key": key_name,
             "bpm": bpm,
             "beats_per_bar": 4,
@@ -914,6 +988,171 @@ class ChordRecorder:
         }
         _atomic_write_json(dest_path, payload)
         return load_song_file(dest_path)
+
+
+# ---------------------------------------------------------------------------
+# Universal Groove & Arpeggio Engine (Free Play + All Songs)
+# ---------------------------------------------------------------------------
+
+# Classic 8-eighth-note pop/acoustic strum bar: Down - Down-Up - Up-Down-Up
+_POP_STRUM_SLOTS: tuple[tuple[int, bool] | None, ...] = (
+    (86, False),  # 0: Beat 1 Down (accent)
+    None,         # 1: 1&
+    (78, False),  # 2: Beat 2 Down
+    (64, True),   # 3: 2& Up
+    None,         # 4: Beat 3 (syncopated tie)
+    (68, True),   # 5: 3& Up
+    (80, False),  # 6: Beat 4 Down
+    (62, True),   # 7: 4& Up
+)
+
+# Public-domain Pachelbel Canon in D (ca. 1680) lyrical companion motif (in Key of D = 2):
+_CANON_IN_D_MOTIF_IN_D: tuple[tuple[int, int], ...] = (
+    (78, 74),  # 0: D     -> F#5, D5
+    (76, 73),  # 1: A/C#  -> E5,  C#5
+    (74, 71),  # 2: Bm    -> D5,  B4
+    (73, 69),  # 3: F#m/A -> C#5, A4
+    (71, 67),  # 4: G     -> B4,  G4
+    (69, 66),  # 5: D/F#  -> A4,  F#4
+    (71, 74),  # 6: G     -> B4,  D5
+    (73, 76),  # 7: A     -> C#5, E5
+)
+MAX_GROOVE_CATCHUP_SLOTS: int = 2
+
+
+class GrooveEngine:
+    """Universal 60 Hz musical accompaniment scheduler across Free Play and Song Practice."""
+
+    def __init__(self) -> None:
+        self._active_notes: tuple[int, ...] = ()
+        self._active_mode: GrooveKind = "off"
+        self._block_chord_sounding: bool = False
+        self._anchor_s: float = 0.0
+        self._last_slot_count: int = -1
+
+    def reset_and_silence(self, osc_bridge: SynthOscBridge | None = None) -> None:
+        self._active_notes = ()
+        self._block_chord_sounding = False
+        self._last_slot_count = -1
+        if osc_bridge is not None:
+            osc_bridge.send_chord(())
+
+    def tick(
+        self,
+        *,
+        midi_notes: tuple[int, ...],
+        mode: GrooveKind,
+        bpm: int,
+        now_s: float,
+        osc_bridge: SynthOscBridge | None,
+        canon_motif_step: int | None = None,
+        key_index: int = 2,
+    ) -> None:
+        """Advance strumming or arpeggio accompaniment strictly while `midi_notes` is held."""
+        assert math.isfinite(now_s)
+        eff_bpm = max(30, min(260, bpm))
+
+        if len(midi_notes) == 0:
+            self._active_notes = ()
+            self._active_mode = mode
+            self._block_chord_sounding = False
+            self._last_slot_count = -1
+            if osc_bridge is not None:
+                osc_bridge.send_chord(())
+            return
+
+        if mode == "off":
+            self._active_notes = midi_notes
+            self._active_mode = "off"
+            self._block_chord_sounding = True
+            self._last_slot_count = -1
+            if osc_bridge is not None:
+                osc_bridge.send_chord(midi_notes)
+            return
+
+        slot_dur_s = 30.0 / float(eff_bpm)
+        assert slot_dur_s > 0.0
+
+        if mode == "pop_strum":
+            if midi_notes != self._active_notes or self._active_mode != "pop_strum":
+                self._active_notes = midi_notes
+                self._active_mode = "pop_strum"
+                self._anchor_s = now_s
+                self._last_slot_count = 0
+                self._block_chord_sounding = True
+                if osc_bridge is not None:
+                    sent = osc_bridge.send_chord(midi_notes)
+                    if not sent:
+                        osc_bridge.send_strum(86, up_stroke=False)
+                return
+
+            elapsed = max(0.0, now_s - self._anchor_s)
+            slot_count = int(elapsed / slot_dur_s)
+            if slot_count - self._last_slot_count > MAX_GROOVE_CATCHUP_SLOTS:
+                self._last_slot_count = slot_count - 1
+            for _ in range(MAX_GROOVE_CATCHUP_SLOTS):
+                if self._last_slot_count >= slot_count:
+                    break
+                self._last_slot_count += 1
+                hit = _POP_STRUM_SLOTS[self._last_slot_count % len(_POP_STRUM_SLOTS)]
+                if hit is not None and osc_bridge is not None:
+                    vel, up_stroke = hit
+                    osc_bridge.send_strum(vel, up_stroke=up_stroke)
+            return
+
+        # Arpeggio modes: "ballad_arp" (bass -> 5th -> root -> 3rd -> 5th) and "classic_arp"
+        bass = midi_notes[0]
+        u_low = midi_notes[1] if len(midi_notes) >= 2 else bass
+        u_mid = midi_notes[2] if len(midi_notes) >= 3 else u_low
+        u_high = midi_notes[-1]
+
+        if mode == "ballad_arp":
+            notes_8 = (bass, u_high, u_low, u_mid, u_high, u_low, u_mid, u_high)
+            vels_8 = (82, 64, 68, 72, 66, 66, 70, 62)
+            dur_ms = max(160, min(2600, round(slot_dur_s * 1750.0)))
+        else:
+            notes_8 = (bass, u_low, u_mid, u_high, u_mid, u_low, u_mid, u_high)
+            vels_8 = (80, 64, 68, 74, 66, 62, 68, 64)
+            dur_ms = max(160, min(2400, round(slot_dur_s * 1600.0)))
+
+        def _fire_slot(slot_number: int) -> None:
+            if osc_bridge is None:
+                return
+            s = slot_number % 8
+            osc_bridge.send_arp_note(notes_8[s], vels_8[s], dur_ms, companion=False)
+            if mode == "classic_arp" and canon_motif_step is not None:
+                c_idx = canon_motif_step % len(_CANON_IN_D_MOTIF_IN_D)
+                primary_d, echo_d = _CANON_IN_D_MOTIF_IN_D[c_idx]
+                semitone_shift = ((key_index - 2 + 6) % 12) - 6
+                if s in (0, 4):
+                    m_note = max(36, min(96, primary_d + semitone_shift))
+                    osc_bridge.send_arp_note(
+                        m_note, 54, min(3200, dur_ms * 2), companion=True
+                    )
+                elif s in (2, 6):
+                    e_note = max(36, min(96, echo_d + semitone_shift))
+                    osc_bridge.send_arp_note(e_note, 44, dur_ms, companion=True)
+
+        if midi_notes != self._active_notes or self._active_mode != mode:
+            if self._block_chord_sounding and osc_bridge is not None:
+                osc_bridge.send_chord(())
+                self._block_chord_sounding = False
+            self._active_notes = midi_notes
+            self._active_mode = mode
+            self._anchor_s = now_s
+            self._last_slot_count = 0
+            _fire_slot(0)
+            return
+
+        elapsed = max(0.0, now_s - self._anchor_s)
+        slot_count = int(elapsed / slot_dur_s)
+        if slot_count - self._last_slot_count > MAX_GROOVE_CATCHUP_SLOTS:
+            self._last_slot_count = slot_count - 1
+        for _ in range(MAX_GROOVE_CATCHUP_SLOTS):
+            if self._last_slot_count >= slot_count:
+                break
+            self._last_slot_count += 1
+            _fire_slot(self._last_slot_count)
 
 
 # ---------------------------------------------------------------------------

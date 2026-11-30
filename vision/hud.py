@@ -457,6 +457,9 @@ class GestureSynthHud:
         songs: Sequence[SongSpec] = (),
         recording_active: bool = False,
         recorded_count: int = 0,
+        groove_label: str = "Groove: Off",
+        groove_active: bool = False,
+        free_play_bpm: int = 82,
         sf2_label: str = "SF2: GeneralUser",
         soundfonts: Sequence[Path] = (),
         active_sf2_path: Path | None = None,
@@ -527,6 +530,9 @@ class GestureSynthHud:
             has_active_song=(practice is not None),
             recording_active=recording_active,
             recorded_count=recorded_count,
+            groove_label=groove_label,
+            groove_active=groove_active,
+            free_play_bpm=free_play_bpm,
             sf2_label=sf2_label,
             show_sf2_menu=ui.show_sf2_menu,
             show_guide=ui.show_guide,
@@ -934,6 +940,9 @@ class GestureSynthHud:
         has_active_song: bool,
         recording_active: bool,
         recorded_count: int,
+        groove_label: str,
+        groove_active: bool,
+        free_play_bpm: int,
         sf2_label: str,
         show_sf2_menu: bool,
         show_guide: bool,
@@ -1177,6 +1186,65 @@ class GestureSynthHud:
                 )
                 + gap
             )
+            rx = (
+                self._draw_pill_button(
+                    canvas,
+                    x=rx,
+                    y=row2_y,
+                    label=groove_label,
+                    action_id="cycle_groove",
+                    hitboxes=hitboxes,
+                    mouse_xy=mouse_xy,
+                    active_gold=groove_active,
+                    pad_x=10,
+                    height=row2_h,
+                )
+                + gap
+            )
+            if groove_active and not has_active_song:
+                rx = (
+                    self._draw_pill_button(
+                        canvas,
+                        x=rx,
+                        y=row2_y,
+                        label="\u2039",
+                        action_id="bpm_down",
+                        hitboxes=hitboxes,
+                        mouse_xy=mouse_xy,
+                        pad_x=7,
+                        height=row2_h,
+                    )
+                    + 2
+                )
+                rx = (
+                    self._draw_pill_button(
+                        canvas,
+                        x=rx,
+                        y=row2_y,
+                        label=f"{free_play_bpm} BPM",
+                        action_id="bpm_up",
+                        hitboxes=hitboxes,
+                        mouse_xy=mouse_xy,
+                        active_gold=True,
+                        pad_x=8,
+                        height=row2_h,
+                    )
+                    + 2
+                )
+                rx = (
+                    self._draw_pill_button(
+                        canvas,
+                        x=rx,
+                        y=row2_y,
+                        label="\u203a",
+                        action_id="bpm_up",
+                        hitboxes=hitboxes,
+                        mouse_xy=mouse_xy,
+                        pad_x=7,
+                        height=row2_h,
+                    )
+                    + gap
+                )
         rx = (
             self._draw_pill_button(
                 canvas,
@@ -1821,7 +1889,7 @@ class GestureSynthHud:
         draw.line((32, foot_y - 12, card_w - 32, foot_y - 12), fill=(255, 255, 255, 32), width=1)
         draw.text(
             (32, foot_y),
-            "Keys:  [ / ] Key  \u2022  1\u20137 Presets  \u2022  t Theremin  \u2022  k Snap/Glide  \u2022  m 1-Hand  \u2022  Click or Space / ? to close",
+            "Keys:  [ / ] Key  \u2022  1\u20137 Presets  \u2022  b Groove  \u2022  t Theremin  \u2022  m 1-Hand  \u2022  Click or Space / ? to close",
             font=self._font_guide_body,
             fill=(255, 224, 145, 235),
         )

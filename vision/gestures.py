@@ -52,7 +52,7 @@ MAX_DETECTED_HANDS: int = 2
 FINGERTIP_INDICES: tuple[int, ...] = (4, 8, 12, 16, 20)
 FINGER_MOTION_THRESHOLD: float = 1.25  # Palm-scales/sec settle gate
 FINGER_JITTER_DEADZONE: float = 0.042  # Palm-scales (~2px noise immunity)
-FINGER_SPEED_TAU_S: float = 0.016  # Continuous-time EMA tau for FPS-invariant decay
+FINGER_SPEED_TAU_S: float = 0.011  # Continuous-time EMA tau for crisp settle detection
 MAX_MOTION_HOLD_MS: float = 280.0  # Safety cap so tremor never blocks a real chord
 CHORD_TO_CHORD_DWELL_MS: float = 140.0
 MUTE_TO_CHORD_DWELL_MS: float = 95.0
@@ -1365,11 +1365,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     from vision.hud import GestureSynthHud, HudUiState, WaveOscReceiver
     from vision.songbook import (
+        DEFAULT_FREE_PLAY_BPM,
+        MAX_GROOVE_BPM,
+        MIN_GROOVE_BPM,
         ChordRecorder,
+        GrooveEngine,
+        GrooveKind,
         PracticeSession,
         PracticeSnapshot,
         SongSpec,
+        cycle_groove_kind,
         discover_songs,
+        format_groove_hud_label,
         preset_index_for_name,
         prompt_import_chordpro_async,
         prompt_open_soundfont_async,
@@ -1473,7 +1480,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
-        cap = open_webcam(args.camera, args.width, args.height)
+        cap = open_webcam(
+            args.camera, args.width, args.height, low_res=bool(args.low_res)
+        )
     except RuntimeError as exc:
         if getattr(sys, "frozen", False):
             raise
@@ -1509,7 +1518,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         show_inspector=bool(args.debug),
         preset_banner_until=3.0,
     )
-    stabilizer = GestureStabilizer()
+    stabilizer = GestureStabilizer(aspect_ratio=aspect_ratio)
+    groove_engine = GrooveEngine()
+    groove_mode: GrooveKind = "off"
+    free_play_bpm: int = DEFAULT_FREE_PLAY_BPM
+    prev_upper_notes: tuple[int, ...] | None = None
+    last_det_seq: int = -1
 
     # Beginner-friendly defaults: In-Key lock ON + comfortable Fixed 75% volume ON!
     preset_index = int(args.preset)
@@ -1609,8 +1623,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         theremin_expr_ema = 0.0
         theremin_vib_ema = 0.0
         theremin_prev_snapped_midi = -1
+        groove_engine.reset_and_silence(osc_bridge)
         if osc_bridge is not None:
             osc_bridge.silence_all_notes()
+
+    def cycle_groove_live() -> None:
+        nonlocal groove_mode
+        groove_mode = cycle_groove_kind(groove_mode)
+
+    def step_free_play_bpm(delta: int) -> None:
+        nonlocal free_play_bpm
+        free_play_bpm = max(
+            MIN_GROOVE_BPM, min(MAX_GROOVE_BPM, free_play_bpm + delta)
+        )
 
     def toggle_theremin_snap_live(now_elapsed: float) -> None:
         nonlocal theremin_scale_snap
@@ -1636,13 +1661,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     def load_song_into_practice(
         song: SongSpec, *, now_elapsed: float, tutorial_defaults: bool = False
     ) -> None:
-        nonlocal play_mode, key_index, preset_index, diatonic_lock, left_hand_only, practice_session
+        nonlocal play_mode, key_index, preset_index, diatonic_lock, left_hand_only
+        nonlocal practice_session, groove_mode, prev_upper_notes
         if play_mode != "Chords":
             play_mode = "Chords"
+            groove_engine.reset_and_silence(osc_bridge)
             if osc_bridge is not None:
                 osc_bridge.silence_all_notes()
         key_index = song.key_index
         preset_index = preset_index_for_name(song.recommended_preset)
+        groove_mode = song.groove
+        prev_upper_notes = None
         ui_state.preset_banner_until = now_elapsed + 2.2
         if osc_bridge is not None:
             osc_bridge.send_preset(preset_index)
@@ -1678,13 +1707,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             recorder.start()
         else:
             cur_bpm = (
-                practice_session.song.bpm if practice_session is not None else 84
+                practice_session.song.bpm
+                if practice_session is not None
+                else free_play_bpm
             )
             saved = recorder.stop_and_save(
                 now_s=now_elapsed,
                 key_name=MUSICAL_KEYS[key_index],
                 preset_name=PRESET_NAMES[preset_index],
                 bpm=cur_bpm,
+                groove=groove_mode,
             )
             if saved is not None:
                 songs_catalog = list(discover_songs())
@@ -1704,8 +1736,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     cv2.setMouseCallback(window_title, ui_state.on_mouse)
 
     display_buf = np.empty((args.height, args.width, 3), dtype=np.uint8)
-    t0 = time.perf_counter()
-    prev_ui_t = t0
+    mono_t0 = time.monotonic()
+    prev_ui_t = time.perf_counter()
     render_fps = 60.0
     min_frame_dt = 1.0 / TARGET_UI_FPS
     last_logged_notes: tuple[int, ...] | None = None
@@ -1729,7 +1761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         for _ in range(10_000_000):
             loop_start = time.perf_counter()
-            elapsed_s = loop_start - t0
+            elapsed_s = time.monotonic() - mono_t0
             dt_ui = max(1e-4, loop_start - prev_ui_t)
             prev_ui_t = loop_start
             render_fps = 0.90 * render_fps + 0.10 * (1.0 / dt_ui)
@@ -1744,7 +1776,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             np.copyto(display_buf, latest_bgr)
             canvas = display_buf
-            raw_cats, lm_tuples, infer_fps = tracker.latest_detections()
+            det_seq, raw_cats, lm_tuples, infer_fps = tracker.latest_detections()
+            tracking_updated = det_seq != last_det_seq
+            last_det_seq = det_seq
+
             assigned = assign_mirrored_hands(
                 raw_cats, lm_tuples, swap_hands=swap_hands
             )
@@ -1755,6 +1790,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     aspect_ratio=aspect_ratio,
                     diatonic_lock=diatonic_lock,
                     prev_quality=stabilizer.last_quality,
+                    prev_fingers=stabilizer.prev_left_fingers,
                 )
                 if "Left" in assigned
                 else None
@@ -1763,19 +1799,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 classify_right_hand(
                     assigned["Right"],
                     aspect_ratio=aspect_ratio,
+                    prev_fingers=stabilizer.prev_right_fingers,
                 )
                 if "Right" in assigned
                 else None
             )
             right_reading = None if left_hand_only else right_reading_any
 
+            now_ms = elapsed_s * 1000.0
             raw_state = stabilizer.update(
                 left_reading,
                 right_reading,
-                now_ms=elapsed_s * 1000.0,
+                now_ms=now_ms,
                 volume_dynamic=vol_dynamic,
                 filter_dynamic=flt_dynamic,
                 left_hand_only=left_hand_only,
+                tracking_updated=tracking_updated,
             )
 
             effective_vol = (
@@ -1795,16 +1834,61 @@ def main(argv: Sequence[str] | None = None) -> int:
                 in_grace_period=raw_state.in_grace_period,
             )
 
+            # Drain any async ChordPro imports or custom .sf2 selections before practice/groove tick
+            for _ in range(4):
+                try:
+                    imp_song = imported_song_queue.get_nowait()
+                except queue.Empty:
+                    break
+                songs_catalog = list(discover_songs())
+                load_song_into_practice(imp_song, now_elapsed=elapsed_s)
+                ui_state.show_songbook = False
+
+            for _ in range(4):
+                try:
+                    picked_sf2 = selected_sf2_queue.get_nowait()
+                except queue.Empty:
+                    break
+                soundfont_catalog = list(discover_soundfont_files([picked_sf2]))
+                active_sf2_path = picked_sf2
+                if osc_bridge is not None:
+                    osc_bridge.send_soundfont(picked_sf2)
+                ui_state.show_sf2_menu = False
+
+            practice_snap: PracticeSnapshot | None = None
+            if practice_session is not None and play_mode == "Chords":
+                practice_snap = practice_session.update(
+                    state,
+                    now_s=elapsed_s,
+                    left_hand_only=left_hand_only,
+                    diatonic_lock=diatonic_lock,
+                )
+
+            active_slash_bass_pc: int | None = None
+            if practice_snap is not None and state.degree is not None:
+                cur_step = practice_snap.current_step
+                if (
+                    cur_step.slash_bass_pc is not None
+                    and state.degree == cur_step.roman
+                ):
+                    active_slash_bass_pc = (
+                        cur_step.slash_bass_pc
+                        + (key_index - practice_snap.song.key_index)
+                    ) % 12
+
             voiced = build_voiced_chord(
                 key_index=key_index,
                 degree=state.degree,
                 quality=state.quality,
                 voicing=state.voicing,
                 octave_shift=state.octave_shift,
+                prev_upper_notes=prev_upper_notes,
+                slash_bass_pc=active_slash_bass_pc,
             )
+            if len(voiced.upper_notes) >= 3:
+                prev_upper_notes = voiced.upper_notes
 
             theremin_state: ThereminState | None = None
-            now_ms = elapsed_s * 1000.0
             if play_mode == "Theremin":
                 pitch_hand_lms = assigned.get("Right") or (
                     assigned.get("Left") if left_hand_only else None
@@ -1880,34 +1964,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                         now_s=elapsed_s,
                     )
             else:
+                canon_step: int | None = None
+                if (
+                    practice_snap is not None
+                    and practice_snap.song.id == "09_canon_in_d"
+                    and practice_snap.is_matching
+                ):
+                    canon_step = practice_snap.step_index
+                active_bpm = (
+                    practice_snap.effective_bpm
+                    if practice_snap is not None
+                    else free_play_bpm
+                )
+                groove_engine.tick(
+                    midi_notes=voiced.midi_notes,
+                    mode=groove_mode,
+                    bpm=active_bpm,
+                    now_s=elapsed_s,
+                    osc_bridge=osc_bridge,
+                    canon_motif_step=canon_step,
+                    key_index=key_index,
+                )
                 if osc_bridge is not None:
-                    osc_bridge.send_chord(voiced.midi_notes)
                     osc_bridge.update_expression(
                         volume=state.volume,
                         filter_cutoff=state.filter_cutoff,
                         now_s=elapsed_s,
                     )
-
-            # Drain any async ChordPro imports or custom .sf2 selections
-            for _ in range(4):
-                try:
-                    imp_song = imported_song_queue.get_nowait()
-                except queue.Empty:
-                    break
-                songs_catalog = list(discover_songs())
-                load_song_into_practice(imp_song, now_elapsed=elapsed_s)
-                ui_state.show_songbook = False
-
-            for _ in range(4):
-                try:
-                    picked_sf2 = selected_sf2_queue.get_nowait()
-                except queue.Empty:
-                    break
-                soundfont_catalog = list(discover_soundfont_files([picked_sf2]))
-                active_sf2_path = picked_sf2
-                if osc_bridge is not None:
-                    osc_bridge.send_soundfont(picked_sf2)
-                ui_state.show_sf2_menu = False
 
             if play_mode == "Chords" and recorder.recording:
                 recorder.observe_chord(
@@ -1917,15 +2000,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     voicing=state.voicing,
                     octave_shift=state.octave_shift,
                     now_s=elapsed_s,
-                )
-
-            practice_snap: PracticeSnapshot | None = None
-            if practice_session is not None and play_mode == "Chords":
-                practice_snap = practice_session.update(
-                    state,
-                    now_s=elapsed_s,
-                    left_hand_only=left_hand_only,
-                    diatonic_lock=diatonic_lock,
                 )
 
             is_playing_anything = (
@@ -1984,6 +2058,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 songs=songs_catalog,
                 recording_active=recorder.recording,
                 recorded_count=recorder.recorded_count,
+                groove_label=format_groove_hud_label(groove_mode),
+                groove_active=(groove_mode != "off"),
+                free_play_bpm=free_play_bpm,
                 sf2_label=format_soundfont_hud_label(active_sf2_path),
                 soundfonts=soundfont_catalog,
                 active_sf2_path=active_sf2_path,
@@ -2038,6 +2115,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 elif matched_action == "stop_song":
                     practice_session = None
+                    prev_upper_notes = None
+                elif matched_action == "cycle_groove":
+                    cycle_groove_live()
+                elif matched_action == "bpm_down":
+                    step_free_play_bpm(-4)
+                elif matched_action == "bpm_up":
+                    step_free_play_bpm(+4)
                 elif matched_action == "toggle_practice_mode":
                     if practice_session is not None:
                         practice_session.cycle_mode(elapsed_s)
@@ -2133,6 +2217,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 step_master_volume(+VOLUME_STEP, elapsed_s)
             elif key == ord("t"):
                 toggle_play_mode_live()
+            elif key == ord("b"):
+                cycle_groove_live()
+            elif key in (ord(","), ord("<")):
+                step_free_play_bpm(-4)
+            elif key in (ord("."), ord(">")):
+                step_free_play_bpm(+4)
             elif key == ord("k"):
                 toggle_theremin_snap_live(elapsed_s)
             elif key == ord("s"):

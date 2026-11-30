@@ -82,23 +82,27 @@ PRESET_NAMES: tuple[str, ...] = (
     "Horns",
 )
 
-# Upper-structure intervals (in semitones above chord_root in C4..B4) before bass addition:
-#   - Root Triad:    [0, 4, 7] (Major) / [0, 3, 7] (Minor)
-#   - 1st Inversion: [4, 7, 12] (Major, root moved +12) / [3, 7, 12] (Minor, root moved +12)
-#   - 7th:           [0, 4, 7, 11] (Maj7) / [0, 3, 7, 10] (Min7)
-#   - Dom7/Dim7:     [0, 4, 7, 10] (Dom7) / [0, 3, 6, 9] (Dim7)
-_UPPER_INTERVALS: dict[tuple[ChordQuality, VoicingKind], tuple[int, ...]] = {
+# Chord pitch-class intervals (semitones above chord root) used for tight C4..C5 voice leading:
+_CHORD_INTERVALS: dict[tuple[ChordQuality, VoicingKind], tuple[int, ...]] = {
     ("Major", "Root"): (0, 4, 7),
     ("Minor", "Root"): (0, 3, 7),
-    ("Major", "1st Inv"): (4, 7, 12),
-    ("Minor", "1st Inv"): (3, 7, 12),
+    ("Major", "1st Inv"): (0, 4, 7),
+    ("Minor", "1st Inv"): (0, 3, 7),
     ("Major", "7th"): (0, 4, 7, 11),
     ("Minor", "7th"): (0, 3, 7, 10),
     ("Major", "Dom7/Dim7"): (0, 4, 7, 10),
     ("Minor", "Dom7/Dim7"): (0, 3, 6, 9),
 }
 
-BASE_CHORD_ROOT_MIDI: int = 60  # C4; keeps upper voices in C4..B5 and bass in C3..Eb4 (C2..Eb3 with -8ve)
+# Explicit 1st-inversion upper layout (3rd on bottom of upper structure when Right hand asks for 1st Inv):
+_EXPLICIT_FIRST_INV_INTERVALS: dict[ChordQuality, tuple[int, ...]] = {
+    "Major": (4, 7, 12),
+    "Minor": (3, 7, 12),
+}
+
+BASS_REGISTER_BASE_MIDI: int = 48  # C3..B3 (C2..B2 with -8ve)
+UPPER_REGISTER_BASE_MIDI: int = 60  # Tight C4..C5 (60..72) voice-led upper register
+UPPER_REGISTER_MAX_OFFSET: int = 12  # C5 = 60 + 12 = 72
 EXPR_MIN_DELTA: float = 0.008
 EXPR_MIN_INTERVAL_S: float = 1.0 / 60.0
 
@@ -113,6 +117,7 @@ class VoicedChord:
     midi_notes: tuple[int, ...]
     chord_symbol: str
     subtitle: str
+    upper_notes: tuple[int, ...] = ()
 
 
 def parse_key_index(key_name: str) -> int:
@@ -173,7 +178,11 @@ _FLAT_MINOR_ROOTS: frozenset[int] = frozenset({0, 2, 3, 5, 7, 8, 10})  # Cm, Dm,
 
 
 def _format_chord_symbol(
-    root_pc: int, quality: ChordQuality, voicing: VoicingKind
+    root_pc: int,
+    quality: ChordQuality,
+    voicing: VoicingKind,
+    *,
+    slash_bass_pc: int | None = None,
 ) -> str:
     pc = root_pc % 12
     root_name = MUSICAL_KEYS[pc]
@@ -181,6 +190,17 @@ def _format_chord_symbol(
         pc in _FLAT_MAJOR_ROOTS if quality == "Major" else pc in _FLAT_MINOR_ROOTS
     )
     bass_table = MUSICAL_KEYS if use_flats else _SHARP_PC_NAMES
+
+    if slash_bass_pc is not None:
+        bass_pc = slash_bass_pc % 12
+        bass_name = bass_table[bass_pc]
+        if voicing == "7th":
+            core = f"{root_name}maj7" if quality == "Major" else f"{root_name}m7"
+        elif voicing == "Dom7/Dim7":
+            core = f"{root_name}7" if quality == "Major" else f"{root_name}dim7"
+        else:
+            core = root_name if quality == "Major" else f"{root_name}m"
+        return core if bass_pc == pc else f"{core}/{bass_name}"
 
     if voicing == "Root":
         return root_name if quality == "Major" else f"{root_name}m"
@@ -196,6 +216,50 @@ def _format_chord_symbol(
     raise AssertionError(f"Unreachable voicing: {voicing!r}")
 
 
+def _voice_leading_distance(
+    cand: tuple[int, ...], prev: Sequence[int]
+) -> int:
+    """Compute total semitone movement between `cand` and `prev` upper chord structures."""
+    assert len(cand) >= 3 and len(prev) >= 3
+    if len(cand) == len(prev):
+        return sum(abs(a - b) for a, b in zip(cand, prev))
+    nearest_sum = sum(min(abs(c - p) for p in prev) for c in cand)
+    outer_anchor = abs(cand[0] - prev[0]) + abs(cand[-1] - prev[-1])
+    return nearest_sum + outer_anchor
+
+
+def _select_tight_upper_voicing(
+    *,
+    root_pc: int,
+    intervals: tuple[int, ...],
+    octave_shift: int,
+    prev_upper_notes: Sequence[int] | None,
+) -> tuple[int, ...]:
+    """Generate inversions inside tight C4..C5 (`60..72`, `-12` for `-8ve`) and pick smoothest."""
+    oct_offset = octave_shift * 12
+    low_midi = UPPER_REGISTER_BASE_MIDI + oct_offset
+    high_midi = low_midi + UPPER_REGISTER_MAX_OFFSET
+
+    pcs = tuple(sorted({(root_pc + iv) % 12 for iv in intervals}))
+    v0 = tuple(low_midi + pc for pc in pcs)
+
+    candidates: list[tuple[int, ...]] = [v0]
+    if v0[0] + 12 <= high_midi:
+        candidates.append((*v0[1:], v0[0] + 12))
+
+    assert all(
+        low_midi <= n <= high_midi for cand in candidates for n in cand
+    ), "All tight upper-register candidates must stay within C4..C5 (or C3..C4 with -8ve)"
+
+    if prev_upper_notes is None or len(prev_upper_notes) < 3:
+        return v0
+
+    return min(
+        candidates,
+        key=lambda cand: _voice_leading_distance(cand, prev_upper_notes),
+    )
+
+
 def build_voiced_chord(
     *,
     key_index: int,
@@ -204,8 +268,10 @@ def build_voiced_chord(
     voicing: VoicingKind,
     octave_shift: int = 0,
     include_bass: bool = True,
+    prev_upper_notes: Sequence[int] | None = None,
+    slash_bass_pc: int | None = None,
 ) -> VoicedChord:
-    """Build exact sorted MIDI notes (`0..=127`) for `(key, degree, quality, voicing, octave_shift)`."""
+    """Build smooth voice-led MIDI notes (`C3..B3` bass + `C4..C5` upper voices) across all 12 keys."""
     if not (0 <= key_index < len(MUSICAL_KEYS)):
         raise ValueError(f"key_index {key_index} out of bounds 0..11")
     if octave_shift not in (-1, 0):
@@ -224,26 +290,41 @@ def build_voiced_chord(
             midi_notes=(),
             chord_symbol="Mute",
             subtitle="Muted",
+            upper_notes=(),
         )
 
     if degree not in DEGREE_SEMITONES:
         raise ValueError(f"Invalid scale degree: {degree!r}")
 
-    intervals = _UPPER_INTERVALS.get((quality, voicing))
+    intervals = _CHORD_INTERVALS.get((quality, voicing))
     if intervals is None:
         raise ValueError(f"Unsupported (quality, voicing): {(quality, voicing)!r}")
 
     root_pc = (key_index + DEGREE_SEMITONES[degree]) % 12
-    chord_root_midi = BASE_CHORD_ROOT_MIDI + root_pc + (octave_shift * 12)
+    oct_offset = octave_shift * 12
 
-    upper_notes = [chord_root_midi + iv for iv in intervals]
-    if include_bass:
-        # Place bass 1 octave below the lowest upper voice (preserves true 1st inversion
-        # with the 3rd in the bass while giving root-position/7th chords a warm root bass!).
-        bass_note = upper_notes[0] - 12
-        all_notes = [bass_note, *upper_notes]
+    if voicing == "1st Inv" and slash_bass_pc is None:
+        # Explicit Right-hand 1st Inversion: place 3rd in C3..B3 bass and 1st-inv triad above
+        third_offset = 4 if quality == "Major" else 3
+        bass_pc = (root_pc + third_offset) % 12
+        chord_root_midi = UPPER_REGISTER_BASE_MIDI + root_pc + oct_offset
+        upper_tuple = tuple(
+            chord_root_midi + iv for iv in _EXPLICIT_FIRST_INV_INTERVALS[quality]
+        )
     else:
-        all_notes = upper_notes
+        bass_pc = (slash_bass_pc % 12) if slash_bass_pc is not None else root_pc
+        upper_tuple = _select_tight_upper_voicing(
+            root_pc=root_pc,
+            intervals=intervals,
+            octave_shift=octave_shift,
+            prev_upper_notes=prev_upper_notes,
+        )
+
+    if include_bass:
+        bass_note = BASS_REGISTER_BASE_MIDI + bass_pc + oct_offset
+        all_notes: list[int] = [bass_note, *upper_tuple]
+    else:
+        all_notes = list(upper_tuple)
 
     dedup_sorted = tuple(sorted({n for n in all_notes if 0 <= n <= 127}))
     assert len(dedup_sorted) >= 3, "Active chord must contain at least 3 valid MIDI notes"
@@ -256,8 +337,11 @@ def build_voiced_chord(
         voicing=voicing,
         octave_shift=octave_shift,
         midi_notes=dedup_sorted,
-        chord_symbol=_format_chord_symbol(root_pc, quality, voicing),
+        chord_symbol=_format_chord_symbol(
+            root_pc, quality, voicing, slash_bass_pc=slash_bass_pc
+        ),
         subtitle=subtitle,
+        upper_notes=upper_tuple,
     )
 
 
@@ -614,6 +698,36 @@ class SynthOscBridge:
             return False
         self._sender.send_message("/synth/chord", list(clean_tuple))
         self._last_notes = clean_tuple
+        return True
+
+    def send_strum(self, velocity: int = 82, *, up_stroke: bool = False) -> bool:
+        """Send `/synth/strum [velocity, direction]` to re-articulate the currently held chord."""
+        if self._closed:
+            return False
+        vel = max(1, min(127, velocity))
+        direction = -1 if up_stroke else 1
+        self._sender.send_message("/synth/strum", [vel, direction])
+        return True
+
+    def send_arp_note(
+        self,
+        note: int,
+        velocity: int = 78,
+        duration_ms: int = 320,
+        *,
+        companion: bool = False,
+    ) -> bool:
+        """Send `/synth/arp_note [note, vel, duration_ms, companion]` and arm clean mute release."""
+        if self._closed or not (0 <= note <= 127):
+            return False
+        vel = max(1, min(127, velocity))
+        dur = max(20, min(8000, duration_ms))
+        self._sender.send_message(
+            "/synth/arp_note", [note, vel, dur, 1 if companion else 0]
+        )
+        if self._last_notes == ():
+            # Mark active arpeggio voices so a subsequent send_chord(()) transmits /synth/chord []
+            self._last_notes = None
         return True
 
     def send_lead_note(self, midi_note: int) -> bool:
