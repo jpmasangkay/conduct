@@ -1,26 +1,31 @@
 mod engine;
 mod filter;
+mod midi;
 mod osc;
 
 use std::f32::consts::PI;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use midir::MidiOutputConnection;
 use rtrb::{Consumer, Producer, RingBuffer};
-use rustysynth::SoundFont;
+use rustysynth::{SoundFont, Synthesizer};
 
 use crate::engine::{
-    load_soundfont, resolve_soundfont_path, ChordEngine, EngineSnapshot, DEFAULT_CHORD_VELOCITY,
-    MAX_CHORD_NOTES, PRESETS,
+    build_prepared_soundfont, load_custom_soundfont, load_soundfont, resolve_soundfont_path,
+    ChordEngine, EngineSnapshot, PreparedSoundFont, DEFAULT_CHORD_VELOCITY, MAX_CHORD_NOTES,
+    PRESETS,
 };
 use crate::filter::norm_to_cutoff_hz;
+use crate::midi::{enumerate_midi_ports, MidiOutEngine};
 use crate::osc::{
     bind_localhost_udp, poll_osc_socket_once, spawn_waveform_sender_thread, SynthCommand,
     WaveformDecimator, WaveformFrame, DEFAULT_OSC_IN_PORT, DEFAULT_WAVE_OUT_PORT, WAVE_SAMPLES,
@@ -30,6 +35,8 @@ use crate::osc::{
 const COMMAND_RING_CAPACITY: usize = 256;
 /// Lock-free SPSC waveform ring buffer capacity (audio callback -> UDP telemetry thread).
 const WAVEFORM_RING_CAPACITY: usize = 32;
+/// Lock-free SPSC SoundFont hot-swap & retirement ring capacity.
+const SOUNDFONT_RING_CAPACITY: usize = 4;
 /// Explicit upper bound on commands drained in a single audio callback invocation.
 const MAX_COMMANDS_PER_CALLBACK: usize = 64;
 /// Cooldown between WASAPI output stream rebuild attempts when hardware is re-enumerating.
@@ -40,6 +47,7 @@ const MAX_CLI_ARGS: usize = 32;
 #[derive(Debug)]
 struct CliOptions {
     test_progression: bool,
+    list_midi: bool,
     preset_index: usize,
     osc_port: u16,
     wave_port: u16,
@@ -50,6 +58,7 @@ struct CliOptions {
 fn parse_cli_args() -> Result<CliOptions, String> {
     let mut opts = CliOptions {
         test_progression: false,
+        list_midi: false,
         preset_index: 0, // Default live preset: [0] Warm Synth (GM 89)
         osc_port: DEFAULT_OSC_IN_PORT,
         wave_port: DEFAULT_WAVE_OUT_PORT,
@@ -65,6 +74,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
         };
         match arg.as_str() {
             "--test-progression" => opts.test_progression = true,
+            "--list-midi" => opts.list_midi = true,
             "--preset" => {
                 let raw = args
                     .next()
@@ -128,7 +138,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
 }
 
 fn print_usage() {
-    println!("gesture-synth audio-engine v{}", env!("CARGO_PKG_VERSION"));
+    println!("Conduct audio-engine v{}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("USAGE:");
     println!("  cargo run                                  # Live OSC daemon (127.0.0.1:9000 in, 127.0.0.1:9001 wave out)");
@@ -164,9 +174,28 @@ fn drain_commands_lock_free(engine: &mut ChordEngine, cmd_rx: &mut Consumer<Synt
                 let n = (len as usize).min(MAX_CHORD_NOTES);
                 engine.set_chord(&notes[..n], velocity);
             }
+            SynthCommand::Strum {
+                velocity,
+                up_stroke,
+            } => {
+                engine.strum_held_chord(velocity as i32, up_stroke);
+            }
+            SynthCommand::ArpNote {
+                note,
+                velocity,
+                duration_ms,
+                companion,
+            } => {
+                engine.trigger_arp_note(note as i32, velocity as i32, duration_ms, companion);
+            }
+            SynthCommand::LeadNote(note) => engine.set_lead_note(note),
+            SynthCommand::LeadPitch(bend) => engine.set_lead_pitch(bend),
+            SynthCommand::LeadExpr(expr) => engine.set_lead_expression(expr),
+            SynthCommand::LeadVibrato(vib) => engine.set_lead_vibrato(vib),
             SynthCommand::Preset(idx) => engine.set_preset(idx),
             SynthCommand::Volume(vol) => engine.set_volume(vol),
             SynthCommand::Filter(cutoff) => engine.set_filter(cutoff),
+            SynthCommand::LocalAudio(enabled) => engine.set_local_audio(enabled),
             SynthCommand::Panic | SynthCommand::Quit => engine.panic(),
         }
     }
@@ -198,10 +227,23 @@ fn drain_commands_into_snapshot(snap: &mut EngineSnapshot, cmd_rx: &mut Consumer
                 }
                 snap.active_notes_mask = mask;
             }
+            SynthCommand::Strum { .. } | SynthCommand::ArpNote { .. } => {}
+            SynthCommand::LeadNote(note) => {
+                snap.active_lead_note = if (0..=127).contains(&note) { note } else { -1 };
+            }
+            SynthCommand::LeadPitch(bend) => snap.lead_pitch_bend = bend.clamp(-1.0, 1.0),
+            SynthCommand::LeadExpr(expr) => snap.lead_expression = expr.clamp(0.0, 1.0),
+            SynthCommand::LeadVibrato(vib) => snap.lead_vibrato = vib.clamp(0.0, 1.0),
             SynthCommand::Preset(idx) => snap.preset_index = idx.min(PRESETS.len() - 1),
             SynthCommand::Volume(vol) => snap.target_volume = vol.clamp(0.0, 1.0),
             SynthCommand::Filter(flt) => snap.target_filter = flt.clamp(0.0, 1.0),
-            SynthCommand::Panic | SynthCommand::Quit => snap.active_notes_mask = 0,
+            SynthCommand::LocalAudio(enabled) => snap.local_audio_enabled = enabled,
+            SynthCommand::Panic | SynthCommand::Quit => {
+                snap.active_notes_mask = 0;
+                snap.active_lead_note = -1;
+                snap.lead_pitch_bend = 0.0;
+                snap.lead_vibrato = 0.0;
+            }
         }
     }
 }
@@ -211,26 +253,37 @@ struct CallbackEndpoints {
     snapshot: EngineSnapshot,
     cmd_rx: Consumer<SynthCommand>,
     wave_tx: Producer<WaveformFrame>,
+    sf_swap_rx: Consumer<PreparedSoundFont>,
+    sf_retire_tx: Producer<Box<Synthesizer>>,
 }
+
+type SpscBundle = (
+    Consumer<SynthCommand>,
+    Producer<WaveformFrame>,
+    Consumer<PreparedSoundFont>,
+    Producer<Box<Synthesizer>>,
+);
 
 /// Owns `ChordEngine` + `rtrb` SPSC endpoints directly on the audio callback thread with
 /// zero steady-state locks or allocations; hands endpoints back to `handoff` solely on `Drop`.
 struct ActiveCallbackState {
     engine: ChordEngine,
     decimator: WaveformDecimator,
-    endpoints: Option<(Consumer<SynthCommand>, Producer<WaveformFrame>)>,
+    endpoints: Option<SpscBundle>,
     handoff: Arc<Mutex<Option<CallbackEndpoints>>>,
 }
 
 impl Drop for ActiveCallbackState {
     fn drop(&mut self) {
-        if let Some((cmd_rx, wave_tx)) = self.endpoints.take() {
+        if let Some((cmd_rx, wave_tx, sf_swap_rx, sf_retire_tx)) = self.endpoints.take() {
             let snapshot = self.engine.snapshot();
             if let Ok(mut guard) = self.handoff.lock() {
                 *guard = Some(CallbackEndpoints {
                     snapshot,
                     cmd_rx,
                     wave_tx,
+                    sf_swap_rx,
+                    sf_retire_tx,
                 });
             }
         }
@@ -261,7 +314,9 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let Some((cmd_rx, wave_tx)) = state.endpoints.as_mut() else {
+                let Some((cmd_rx, wave_tx, sf_swap_rx, sf_retire_tx)) =
+                    state.endpoints.as_mut()
+                else {
                     for s in data.iter_mut() {
                         *s = Sample::EQUILIBRIUM;
                     }
@@ -269,6 +324,7 @@ where
                 };
 
                 drain_commands_lock_free(&mut state.engine, cmd_rx);
+                state.engine.poll_soundfont_swap(sf_swap_rx, sf_retire_tx);
 
                 let frames = data.len() / channels;
                 state
@@ -310,7 +366,8 @@ fn open_default_output_device() -> Result<(cpal::Device, cpal::SupportedStreamCo
 /// Manages the active WASAPI output stream and rebuilds it automatically if Windows invalidates
 /// the endpoint (e.g. webcam mic activation, headset hot-plug, or sample-rate change).
 struct OutputStreamSupervisor {
-    soundfont: Arc<SoundFont>,
+    shared_soundfont: Arc<Mutex<Arc<SoundFont>>>,
+    shared_sample_rate: Arc<AtomicU32>,
     stream: Option<Stream>,
     parked: Option<CallbackEndpoints>,
     handoff: Arc<Mutex<Option<CallbackEndpoints>>>,
@@ -323,8 +380,7 @@ impl OutputStreamSupervisor {
     fn start_initial(
         soundfont: Arc<SoundFont>,
         preset_index: usize,
-        cmd_rx: Consumer<SynthCommand>,
-        wave_tx: Producer<WaveformFrame>,
+        bundle: SpscBundle,
     ) -> Result<(Self, String, u32, u16, SampleFormat), String> {
         let (device, supported_config) = open_default_output_device()?;
         let device_name = device.to_string();
@@ -335,12 +391,14 @@ impl OutputStreamSupervisor {
         let mut engine = ChordEngine::new(&soundfont, sample_rate)?;
         engine.set_preset(preset_index);
 
+        let shared_soundfont = Arc::new(Mutex::new(soundfont));
+        let shared_sample_rate = Arc::new(AtomicU32::new(sample_rate));
         let handoff = Arc::new(Mutex::new(None));
         let invalidated = Arc::new(AtomicBool::new(false));
         let state = ActiveCallbackState {
             engine,
             decimator: WaveformDecimator::new(sample_rate),
-            endpoints: Some((cmd_rx, wave_tx)),
+            endpoints: Some(bundle),
             handoff: Arc::clone(&handoff),
         };
 
@@ -353,7 +411,8 @@ impl OutputStreamSupervisor {
 
         Ok((
             Self {
-                soundfont,
+                shared_soundfont,
+                shared_sample_rate,
                 stream: Some(stream),
                 parked: None,
                 handoff,
@@ -449,7 +508,11 @@ impl OutputStreamSupervisor {
             return;
         };
         let new_rate = supported_config.sample_rate();
-        let Ok(mut new_engine) = ChordEngine::new(&self.soundfont, new_rate) else {
+        let current_sf = match self.shared_soundfont.lock() {
+            Ok(g) => Arc::clone(&g),
+            Err(_) => return,
+        };
+        let Ok(mut new_engine) = ChordEngine::new(&current_sf, new_rate) else {
             return;
         };
 
@@ -462,7 +525,12 @@ impl OutputStreamSupervisor {
         let state = ActiveCallbackState {
             engine: new_engine,
             decimator: WaveformDecimator::new(new_rate),
-            endpoints: Some((endpoints.cmd_rx, endpoints.wave_tx)),
+            endpoints: Some((
+                endpoints.cmd_rx,
+                endpoints.wave_tx,
+                endpoints.sf_swap_rx,
+                endpoints.sf_retire_tx,
+            )),
             handoff: Arc::clone(&self.handoff),
         };
 
@@ -475,6 +543,7 @@ impl OutputStreamSupervisor {
         ) {
             Ok(rebuilt_stream) => {
                 self.sample_rate = new_rate;
+                self.shared_sample_rate.store(new_rate, Ordering::Release);
                 self.stream = Some(rebuilt_stream);
                 eprintln!(
                     "[audio-engine] Rebuilt output stream cleanly on '{device_name}' ({new_rate} Hz)."
@@ -652,15 +721,89 @@ fn install_ctrlc_handler() -> Result<Arc<AtomicBool>, String> {
     Ok(running)
 }
 
+fn print_midi_ports() {
+    let ports = enumerate_midi_ports();
+    for p in &ports {
+        println!(
+            "MIDI_PORT|{}|{}|{}",
+            p.sorted_index,
+            p.kind.as_tag(),
+            p.name.replace('|', "/")
+        );
+    }
+}
+
+fn spawn_soundfont_loader_thread(
+    shared_soundfont: Arc<Mutex<Arc<SoundFont>>>,
+    shared_sample_rate: Arc<AtomicU32>,
+    mut sf_swap_tx: Producer<PreparedSoundFont>,
+    mut sf_retire_rx: Consumer<Box<Synthesizer>>,
+    running: Arc<AtomicBool>,
+) -> Result<(SyncSender<PathBuf>, thread::JoinHandle<()>), String> {
+    let (req_tx, req_rx) = mpsc::sync_channel::<PathBuf>(SOUNDFONT_RING_CAPACITY);
+    let handle = thread::Builder::new()
+        .name("sf2-hot-loader".to_string())
+        .spawn(move || {
+            while running.load(Ordering::Relaxed) {
+                while let Ok(retired_synth) = sf_retire_rx.pop() {
+                    drop(retired_synth);
+                }
+
+                match req_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(path) => match load_custom_soundfont(&path) {
+                        Ok(sf) => {
+                            let sr = shared_sample_rate.load(Ordering::Acquire);
+                            match build_prepared_soundfont(&sf, sr) {
+                                Ok(prepared) => {
+                                    if let Ok(mut guard) = shared_soundfont.lock() {
+                                        *guard = Arc::clone(&sf);
+                                    }
+                                    if sf_swap_tx.push(prepared).is_ok() {
+                                        eprintln!(
+                                            "[soundfont] Hot-swapped '{}' cleanly ({} Hz).",
+                                            path.display(),
+                                            sr
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!("[soundfont] Failed preparing '{}': {err}", path.display());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[soundfont] Ignored '{}': {err}", path.display());
+                        }
+                    },
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            while let Ok(retired_synth) = sf_retire_rx.pop() {
+                drop(retired_synth);
+            }
+        })
+        .map_err(|e| format!("Failed spawning SoundFont loader thread: {e}"))?;
+    Ok((req_tx, handle))
+}
+
 fn run() -> Result<(), String> {
     let opts = parse_cli_args()?;
     if opts.show_help {
         print_usage();
         return Ok(());
     }
+    if opts.list_midi {
+        print_midi_ports();
+        return Ok(());
+    }
 
     let sf_path = resolve_soundfont_path(opts.soundfont_path.as_deref())?;
-    let soundfont = load_soundfont(&sf_path)?;
+    let soundfont = if opts.soundfont_path.is_some() {
+        load_custom_soundfont(&sf_path)?
+    } else {
+        load_soundfont(&sf_path)?
+    };
 
     // Bind OSC UDP socket upfront so port conflicts fail fast before starting WASAPI.
     let osc_socket = if opts.test_progression {
@@ -673,14 +816,28 @@ fn run() -> Result<(), String> {
 
     let (mut cmd_tx, cmd_rx) = RingBuffer::<SynthCommand>::new(COMMAND_RING_CAPACITY);
     let (wave_tx, wave_rx) = RingBuffer::<WaveformFrame>::new(WAVEFORM_RING_CAPACITY);
+    let (sf_swap_tx, sf_swap_rx) = RingBuffer::<PreparedSoundFont>::new(SOUNDFONT_RING_CAPACITY);
+    let (sf_retire_tx, sf_retire_rx) =
+        RingBuffer::<Box<Synthesizer>>::new(SOUNDFONT_RING_CAPACITY);
 
     let wave_thread =
         spawn_waveform_sender_thread(wave_rx, opts.wave_port, Arc::clone(&running))?;
     let (mut supervisor, device_name, sample_rate, channels, sample_format) =
-        OutputStreamSupervisor::start_initial(soundfont, opts.preset_index, cmd_rx, wave_tx)?;
+        OutputStreamSupervisor::start_initial(
+            soundfont,
+            opts.preset_index,
+            (cmd_rx, wave_tx, sf_swap_rx, sf_retire_tx),
+        )?;
+    let (sf_req_tx, sf_loader_thread) = spawn_soundfont_loader_thread(
+        Arc::clone(&supervisor.shared_soundfont),
+        Arc::clone(&supervisor.shared_sample_rate),
+        sf_swap_tx,
+        sf_retire_rx,
+        Arc::clone(&running),
+    )?;
 
     println!(
-        "gesture-synth audio-engine v{} | device='{}' | rate={} Hz | channels={} | format={} | preset='{}' | sf2='{}'",
+        "Conduct audio-engine v{} | device='{}' | rate={} Hz | channels={} | format={} | preset='{}' | sf2='{}'",
         env!("CARGO_PKG_VERSION"),
         device_name,
         sample_rate,
@@ -691,6 +848,10 @@ fn run() -> Result<(), String> {
     );
 
     let run_result = if let Some(socket) = osc_socket {
+        let mut midi_out: MidiOutEngine<MidiOutputConnection> = MidiOutEngine::new();
+        midi_out.set_preset(opts.preset_index);
+
+        print_midi_ports();
         println!(
             "[READY] OSC listening on 127.0.0.1:{} | /vis/wave ({} floats @ ~40 Hz) -> 127.0.0.1:{}",
             opts.osc_port, WAVE_SAMPLES, opts.wave_port
@@ -698,10 +859,11 @@ fn run() -> Result<(), String> {
         let _ = io::stdout().flush();
 
         while running.load(Ordering::Relaxed) {
-            poll_osc_socket_once(&socket, &mut cmd_tx, &running);
+            poll_osc_socket_once(&socket, &mut cmd_tx, &mut midi_out, &sf_req_tx, &running);
             supervisor.maintain();
         }
 
+        midi_out.all_notes_off();
         let _ = cmd_tx.push(SynthCommand::Panic);
         thread::sleep(Duration::from_millis(25));
         Ok(())
@@ -711,6 +873,8 @@ fn run() -> Result<(), String> {
         res
     };
 
+    drop(sf_req_tx);
+    let _ = sf_loader_thread.join();
     let _ = wave_thread.join();
     supervisor.shutdown();
     run_result

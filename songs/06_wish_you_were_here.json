@@ -1,0 +1,24 @@
+{
+  "id": "06_wish_you_were_here",
+  "title": "Wish You Were Here",
+  "artist": "Avril Lavigne",
+  "difficulty": "Easy",
+  "recommended_preset": "Clean Guitar",
+  "key": "E",
+  "bpm": 82,
+  "beats_per_bar": 4,
+  "steps": [
+    { "section": "Chorus", "symbol": "E", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "B", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C#m", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "A", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "E", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "B", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C#m", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "A", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "F#m", "degree": 2, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "C#m", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "E", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "B", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 }
+  ]
+}

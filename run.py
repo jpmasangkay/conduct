@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Single-command launcher & frozen Windows app entrypoint for Gesture Synth.
+"""Single-command launcher & frozen Windows app entrypoint for Conduct.
 
 Supports both:
   - Dev mode (`python3.11 run.py` or `.\\vision\\.venv\\Scripts\\python.exe run.py`):
     auto-enters `vision/.venv`, checks/builds `audio-engine --release`, and runs in-process.
-  - Packaged portable Windows mode (`GestureSynth.exe` built with PyInstaller `--onedir --noconsole`):
-    locates bundled `assets/` and `audio-engine.exe` relative to `sys.executable` / `sys._MEIPASS`,
+  - Packaged portable Windows mode (`Conduct.exe` built with PyInstaller `--onedir --noconsole`):
+    locates bundled `assets/`, `songs/`, and `audio-engine.exe` relative to `sys.executable` / `sys._MEIPASS`,
     spawns `audio-engine.exe` with `CREATE_NO_WINDOW` (zero console popups), and surfaces any
-    startup failure via a native Windows `MessageBoxW` dialog + `gesture-synth-error.log`.
+    startup failure via a native Windows `MessageBoxW` dialog + `conduct-error.log`.
 """
 
 from __future__ import annotations
@@ -56,8 +56,8 @@ RAW_OSC_QUIT: bytes = b"/synth/quit\x00,\x00\x00\x00"
 
 
 def report_startup_error(user_message: str, detail: str | None = None) -> None:
-    """Write `gesture-synth-error.log` (UTC ISO-8601) and show native Windows `MessageBoxW` when frozen."""
-    log_path = REPO_ROOT / "gesture-synth-error.log"
+    """Write `conduct-error.log` (UTC ISO-8601) and show native Windows `MessageBoxW` when frozen."""
+    log_path = REPO_ROOT / "conduct-error.log"
     ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     log_body = f"[{ts_utc}] {user_message}\n"
     if detail:
@@ -70,7 +70,7 @@ def report_startup_error(user_message: str, detail: str | None = None) -> None:
     except OSError:
         pass
 
-    print(f"[Gesture Synth] ERROR: {user_message}", file=sys.stderr)
+    print(f"[Conduct] ERROR: {user_message}", file=sys.stderr)
     if detail and not IS_FROZEN:
         print(detail, file=sys.stderr)
 
@@ -82,7 +82,7 @@ def report_startup_error(user_message: str, detail: str | None = None) -> None:
                 f"{user_message}\n\nDetails were saved to:\n{log_path}"
             )
             # MB_OK | MB_ICONERROR = 0x00000010
-            ctypes.windll.user32.MessageBoxW(0, dialog_text, "Gesture Synth", 0x10)
+            ctypes.windll.user32.MessageBoxW(0, dialog_text, "Conduct", 0x10)
         except Exception:
             pass
 
@@ -132,7 +132,7 @@ def verify_required_assets(
     if IS_FROZEN:
         raise FileNotFoundError(
             "Required SoundFont or hand-tracking model files are missing from `assets/`.\n"
-            "Please make sure you extracted the entire GestureSynth zip folder before running GestureSynth.exe."
+            "Please make sure you extracted the entire Conduct zip folder before running Conduct.exe."
         )
     raise FileNotFoundError(
         "Missing or incomplete required assets in `assets/`.\n"
@@ -176,8 +176,8 @@ def ensure_audio_engine_built(crate_dir: Path = AUDIO_CRATE_DIR) -> Path:
     if IS_FROZEN:
         if not bin_path.is_file():
             raise RuntimeError(
-                f"Bundled audio engine `{bin_path.name}` was not found beside GestureSynth.exe.\n"
-                "Please extract all files from GestureSynth-Windows-x64.zip into one folder."
+                f"Bundled audio engine `{bin_path.name}` was not found beside Conduct.exe.\n"
+                "Please extract all files from Conduct-Windows-x64.zip into one folder."
             )
         return bin_path
 
@@ -261,12 +261,13 @@ def start_audio_engine_process(
         creationflags=creationflags,
     )
 
-    ready_queue: queue.Queue[tuple[bool, str]] = queue.Queue(maxsize=4)
+    ready_queue: queue.Queue[tuple[bool, str, tuple[str, ...]]] = queue.Queue(maxsize=4)
 
     def drain_output() -> None:
         assert proc.stdout is not None
         signaled = False
         startup_lines: list[str] = []
+        midi_lines: list[str] = []
         for _ in range(1_000_000):
             line = proc.stdout.readline()
             if not line:
@@ -280,18 +281,20 @@ def start_audio_engine_process(
             ):
                 print(f"  {stripped}")
             if not signaled:
+                if stripped.startswith("MIDI_PORT|") and len(midi_lines) < 64:
+                    midi_lines.append(stripped)
                 startup_lines.append(stripped)
                 if "[READY]" in stripped:
                     signaled = True
-                    ready_queue.put((True, stripped))
+                    ready_queue.put((True, stripped, tuple(midi_lines)))
         if not signaled:
-            ready_queue.put((False, "\n".join(startup_lines[-8:])))
+            ready_queue.put((False, "\n".join(startup_lines[-8:]), ()))
 
     reader = threading.Thread(target=drain_output, name="audio-log-drain", daemon=True)
     reader.start()
 
     try:
-        ok, info = ready_queue.get(timeout=ENGINE_READY_TIMEOUT_S)
+        ok, info, midi_port_lines = ready_queue.get(timeout=ENGINE_READY_TIMEOUT_S)
     except queue.Empty as exc:
         stop_audio_engine_process(proc, osc_port=osc_port)
         raise RuntimeError(
@@ -304,6 +307,7 @@ def start_audio_engine_process(
             f"Audio engine could not start (check speakers/headphones connection):\n{info}"
         )
 
+    os.environ["CONDUCT_MIDI_PORTS"] = "\n".join(midi_port_lines)
     return proc
 
 
@@ -424,7 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     audio_proc: subprocess.Popen[str] | None = None
     try:
-        print("[Gesture Synth] Starting Rust SoundFont audio engine...")
+        print("[Conduct] Starting Rust SoundFont audio engine...")
         audio_proc = start_audio_engine_process(
             bin_path,
             sf2_path=sf2_path,
@@ -451,7 +455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.path.insert(0, str(REPO_ROOT))
         from vision.gestures import main as run_vision_main
 
-        print("[Gesture Synth] Ready — opening camera HUD (press 'q' or Esc to close).")
+        print("[Conduct] Ready — opening camera HUD (press 'q' or Esc to close).")
         return run_vision_main(vision_argv)
     except KeyboardInterrupt:
         return 0

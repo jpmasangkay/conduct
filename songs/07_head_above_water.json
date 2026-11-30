@@ -1,0 +1,27 @@
+{
+  "id": "07_head_above_water",
+  "title": "Head Above Water",
+  "artist": "Avril Lavigne",
+  "difficulty": "Easy",
+  "recommended_preset": "Warm Synth",
+  "key": "F",
+  "bpm": 65,
+  "beats_per_bar": 4,
+  "steps": [
+    { "section": "Verse", "symbol": "Dm", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "Bb", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "F", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 8 },
+    { "section": "Chorus", "symbol": "Dm", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "Bb", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "F", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "Bb", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "Dm", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "F", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "Bb", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "Am", "degree": 3, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "F", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 }
+  ]
+}

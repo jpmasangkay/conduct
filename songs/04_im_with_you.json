@@ -1,0 +1,26 @@
+{
+  "id": "04_im_with_you",
+  "title": "I'm with You",
+  "artist": "Avril Lavigne",
+  "difficulty": "Easy",
+  "recommended_preset": "Strings",
+  "key": "A",
+  "bpm": 76,
+  "beats_per_bar": 4,
+  "steps": [
+    { "section": "Verse", "symbol": "A", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "Bm", "degree": 2, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "D", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 8 },
+    { "section": "Verse", "symbol": "A", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "Bm", "degree": 2, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "D", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 8 },
+    { "section": "Chorus", "symbol": "A", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "E", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "F#m", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "D", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "A", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "E", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "F#m", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "D", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 }
+  ]
+}

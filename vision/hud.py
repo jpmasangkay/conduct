@@ -25,7 +25,14 @@ from PIL import Image, ImageDraw, ImageFont
 from pythonosc.osc_packet import OscPacket
 
 from vision.gestures import Point2D, StabilizedGestureState, clamp_unit
-from vision.harmony import PRESET_NAMES, VoicedChord
+from vision.harmony import (
+    PRESET_NAMES,
+    ThereminState,
+    VoicedChord,
+    build_theremin_scale_rail,
+    parse_key_index,
+)
+from vision.songbook import PracticeSnapshot, SongSpec
 
 LOCALHOST: str = "127.0.0.1"
 DEFAULT_WAVE_PORT: int = 9001
@@ -227,6 +234,9 @@ class HudUiState:
     mouse_x: int = -1
     mouse_y: int = -1
     show_guide: bool = True
+    show_songbook: bool = False
+    songbook_page: int = 0
+    show_sf2_menu: bool = False
     show_inspector: bool = False
     preset_banner_until: float = 0.0
     volume_banner_until: float = 0.0
@@ -438,6 +448,18 @@ class GestureSynthHud:
         diatonic_lock: bool = True,
         vol_dynamic: bool = False,
         flt_dynamic: bool = True,
+        midi_label: str = "MIDI: Off",
+        midi_active: bool = False,
+        local_audio_enabled: bool = True,
+        play_mode: str = "Chords",
+        theremin_state: ThereminState | None = None,
+        practice: PracticeSnapshot | None = None,
+        songs: Sequence[SongSpec] = (),
+        recording_active: bool = False,
+        recorded_count: int = 0,
+        sf2_label: str = "SF2: GeneralUser",
+        soundfonts: Sequence[Path] = (),
+        active_sf2_path: Path | None = None,
         ui: HudUiState,
         now_s: float,
         capture_fps: float = 0.0,
@@ -458,13 +480,31 @@ class GestureSynthHud:
         # 2. Soft glowing white 21-point hand landmarks (tight 25x25 integer ROI blits)
         self._draw_glowing_landmarks(canvas_bgr, hand_landmarks_by_side)
 
-        # 3. Tight-ROI bottom glowing magenta/purple oscilloscope ribbon
-        self._draw_glowing_waveform(
-            canvas_bgr, wave_samples, active=state.degree is not None
+        is_theremin = play_mode == "Theremin"
+        wave_active = (
+            (theremin_state is not None and theremin_state.active)
+            if is_theremin
+            else (state.degree is not None)
         )
 
-        # 4. Centered serif Roman numeral + crisp subtitle above waveform
-        self._draw_chord_readout(canvas_bgr, voiced=voiced, state=state)
+        # 3. Tight-ROI bottom glowing magenta/purple oscilloscope ribbon
+        self._draw_glowing_waveform(canvas_bgr, wave_samples, active=wave_active)
+
+        # 4. Centered serif Roman numeral (Chords) OR Theremin Pitch + Right-edge Pitch Rail
+        if is_theremin and theremin_state is not None:
+            self._draw_theremin_pitch_rail(
+                canvas_bgr,
+                key_name=voiced.key_name,
+                theremin=theremin_state,
+            )
+            self._draw_theremin_readout(
+                canvas_bgr,
+                key_name=voiced.key_name,
+                theremin=theremin_state,
+                left_hand_only=left_hand_only,
+            )
+        else:
+            self._draw_chord_readout(canvas_bgr, voiced=voiced, state=state)
 
         # 5. Minimal clickable top-left & top-right corner chrome
         hitboxes: list[HitBox] = []
@@ -472,12 +512,23 @@ class GestureSynthHud:
             canvas_bgr,
             hitboxes=hitboxes,
             key_name=voiced.key_name,
+            play_mode=play_mode,
+            theremin_snap=(theremin_state.scale_snap if theremin_state is not None else True),
             master_volume=master_volume,
             show_vol_toast=(now_s <= ui.volume_banner_until),
             left_hand_only=left_hand_only,
             diatonic_lock=diatonic_lock,
             vol_dynamic=vol_dynamic,
             flt_dynamic=flt_dynamic,
+            midi_label=midi_label,
+            midi_active=midi_active,
+            local_audio_enabled=local_audio_enabled,
+            show_songbook=ui.show_songbook,
+            has_active_song=(practice is not None),
+            recording_active=recording_active,
+            recorded_count=recorded_count,
+            sf2_label=sf2_label,
+            show_sf2_menu=ui.show_sf2_menu,
             show_guide=ui.show_guide,
             mouse_xy=(ui.mouse_x, ui.mouse_y),
         )
@@ -491,9 +542,49 @@ class GestureSynthHud:
             mouse_xy=(ui.mouse_x, ui.mouse_y),
         )
 
+        # 5b. Guided Practice Strip at top-center (when a song is active and guide/drawer not covering it)
+        if (
+            practice is not None
+            and not is_theremin
+            and not ui.show_guide
+            and not ui.show_songbook
+            and not ui.show_sf2_menu
+        ):
+            self._draw_practice_strip(
+                canvas_bgr,
+                practice=practice,
+                hitboxes=hitboxes,
+                mouse_xy=(ui.mouse_x, ui.mouse_y),
+            )
+
+        # 5c. Translucent Songbook Drawer (`s` key or `Songs` pill)
+        if ui.show_songbook and not ui.show_guide:
+            self._draw_songbook_drawer(
+                canvas_bgr,
+                songs=songs,
+                active_song_id=(practice.song.id if practice is not None else None),
+                page=ui.songbook_page,
+                hitboxes=hitboxes,
+                mouse_xy=(ui.mouse_x, ui.mouse_y),
+            )
+
+        # 5d. Translucent SoundFont `.sf2` Hot-Swap Drawer (`u` key or `SF2` pill)
+        if ui.show_sf2_menu and not ui.show_guide:
+            self._draw_sf2_drawer(
+                canvas_bgr,
+                soundfonts=soundfonts,
+                active_sf2_path=active_sf2_path,
+                hitboxes=hitboxes,
+                mouse_xy=(ui.mouse_x, ui.mouse_y),
+            )
+
         # 6. Optional `?` Visual Gesture Cheat Sheet overlay
         if ui.show_guide:
-            self._draw_guide_overlay(canvas_bgr, hitboxes=hitboxes)
+            self._draw_guide_overlay(
+                canvas_bgr,
+                hitboxes=hitboxes,
+                mouse_xy=(ui.mouse_x, ui.mouse_y),
+            )
 
         # 7. Optional `i` compact technical inspector (shows Render FPS vs Camera/Track FPS)
         if ui.show_inspector:
@@ -649,6 +740,134 @@ class GestureSynthHud:
         sy = ry + roman_sprite.shape[0] - 8
         _blit_bgra_sprite(canvas, sub_sprite, sx, sy)
 
+    def _draw_theremin_readout(
+        self,
+        canvas: np.ndarray,
+        *,
+        key_name: str,
+        theremin: ThereminState,
+        left_hand_only: bool,
+    ) -> None:
+        h, w = canvas.shape[:2]
+        if not theremin.active:
+            prompt = (
+                "Raise hand to play Theremin"
+                if left_hand_only
+                else "Right hand: Pitch  \u2022  Left open hand: Expression (fist to silence)"
+            )
+            hint = self._get_text_sprite(
+                prompt,
+                "subtitle",
+                (235, 238, 245, 148),
+                shadow=True,
+            )
+            hx = (w - hint.shape[1]) // 2
+            hy = h - 102
+            _blit_bgra_sprite(canvas, hint, hx, hy)
+            return
+
+        note_rgba = (
+            (255, 224, 132, 255)
+            if theremin.scale_snap
+            else (252, 168, 245, 255)
+        )
+        note_sp = self._get_text_sprite(
+            theremin.display_note, "roman", note_rgba, shadow=True
+        )
+        rx = (w - note_sp.shape[1]) // 2
+        ry = h - 178
+        _blit_bgra_sprite(canvas, note_sp, rx, ry)
+
+        snap_txt = "Scale-Snap" if theremin.scale_snap else "Glide"
+        expr_pct = round(clamp_unit(theremin.expression) * 100.0)
+        sub_text = f"Key {key_name}   \u2022   {snap_txt}   \u2022   Expr {expr_pct}%"
+        sub_sp = self._get_text_sprite(
+            sub_text, "subtitle", (245, 240, 236, 230), shadow=True
+        )
+        sx = (w - sub_sp.shape[1]) // 2
+        sy = ry + note_sp.shape[0] - 8
+        _blit_bgra_sprite(canvas, sub_sp, sx, sy)
+
+    def _draw_theremin_pitch_rail(
+        self,
+        canvas: np.ndarray,
+        *,
+        key_name: str,
+        theremin: ThereminState,
+    ) -> None:
+        h, w = canvas.shape[:2]
+        rail_w = 74
+        rail_x0 = w - 18 - rail_w
+        rail_y0 = 132
+        rail_y1 = h - 128
+        rail_h = rail_y1 - rail_y0
+        if rail_h < 180 or rail_x0 < 200:
+            return
+
+        bg = self._get_pill_bgra(
+            rail_w,
+            rail_h,
+            fill_bgr=(18, 20, 28),
+            alpha_u8=168,
+            border_rgba=(245, 198, 112, 115),
+            radius=12,
+        )
+        _blit_bgra_sprite(canvas, bg, rail_x0, rail_y0)
+
+        pad_y = 16
+        inner_y0 = rail_y0 + pad_y
+        inner_y1 = rail_y1 - pad_y
+        span = max(1, inner_y1 - inner_y0)
+        track_x = rail_x0 + rail_w - 16
+
+        cv2.line(
+            canvas,
+            (track_x, inner_y0),
+            (track_x, inner_y1),
+            (95, 102, 125),
+            1,
+            cv2.LINE_AA,
+        )
+
+        key_idx = parse_key_index(key_name)
+        scale_notes = build_theremin_scale_rail(key_idx)
+        for idx, (m_note, n_label, norm_p) in enumerate(scale_notes):
+            ty = round(inner_y1 - norm_p * span)
+            is_tonic = idx in (0, 7, 14)
+            is_snapped = theremin.active and m_note == theremin.snapped_midi
+
+            tick_len = 10 if (is_tonic or is_snapped) else 5
+            tick_col = (
+                (140, 230, 255)
+                if is_snapped
+                else ((125, 205, 245) if is_tonic else (130, 136, 155))
+            )
+            cv2.line(
+                canvas,
+                (track_x - tick_len, ty),
+                (track_x + 3, ty),
+                tick_col,
+                2 if is_snapped else 1,
+                cv2.LINE_AA,
+            )
+
+            txt_rgba = (
+                (255, 232, 150, 255)
+                if is_snapped
+                else ((245, 220, 155, 225) if is_tonic else (195, 202, 218, 175))
+            )
+            lbl_sp = self._get_text_sprite(n_label, "pill", txt_rgba, shadow=False)
+            lx = rail_x0 + 8
+            ly = ty - lbl_sp.shape[0] // 2
+            _blit_bgra_sprite(canvas, lbl_sp, lx, ly)
+
+        # Glowing indicator dot tracking continuous hand pitch
+        dot_y = round(inner_y1 - clamp_unit(theremin.pitch_norm) * span)
+        halo_col = (240, 95, 225) if theremin.active else (140, 130, 155)
+        core_col = (255, 242, 255) if theremin.active else (205, 205, 215)
+        cv2.circle(canvas, (track_x, dot_y), 9, halo_col, -1, cv2.LINE_AA)
+        cv2.circle(canvas, (track_x, dot_y), 5, core_col, -1, cv2.LINE_AA)
+
     def _draw_pill_button(
         self,
         canvas: np.ndarray,
@@ -700,19 +919,35 @@ class GestureSynthHud:
         *,
         hitboxes: list[HitBox],
         key_name: str,
+        play_mode: str,
+        theremin_snap: bool,
         master_volume: float,
         show_vol_toast: bool,
         left_hand_only: bool,
         diatonic_lock: bool,
         vol_dynamic: bool,
         flt_dynamic: bool,
+        midi_label: str,
+        midi_active: bool,
+        local_audio_enabled: bool,
+        show_songbook: bool,
+        has_active_song: bool,
+        recording_active: bool,
+        recorded_count: int,
+        sf2_label: str,
+        show_sf2_menu: bool,
         show_guide: bool,
         mouse_xy: tuple[int, int],
     ) -> None:
         x = 18
-        y = 18
+        y = 14
+        row1_h = 30
+        row2_y = 50
+        row2_h = 28
         gap = 6
+        is_theremin = play_mode == "Theremin"
 
+        # Row 1 — Core Instrument Controls
         # Key stepper: [<] [Key C] [>]
         x = (
             self._draw_pill_button(
@@ -724,6 +959,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 pad_x=8,
+                height=row1_h,
             )
             + 2
         )
@@ -738,6 +974,7 @@ class GestureSynthHud:
                 mouse_xy=mouse_xy,
                 active_gold=True,
                 pad_x=10,
+                height=row1_h,
             )
             + 2
         )
@@ -751,6 +988,23 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 pad_x=8,
+                height=row1_h,
+            )
+            + gap
+        )
+
+        # Chords vs Theremin Lead Mode (`t` key)
+        x = (
+            self._draw_pill_button(
+                canvas,
+                x=x,
+                y=y,
+                label="Mode: Theremin" if is_theremin else "Mode: Chords",
+                action_id="toggle_play_mode",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=is_theremin,
+                height=row1_h,
             )
             + gap
         )
@@ -766,24 +1020,42 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=left_hand_only,
+                height=row1_h,
             )
             + gap
         )
 
-        # Diatonic In-Key Lock vs Free Wrist-Tilt Major/Minor
-        x = (
-            self._draw_pill_button(
-                canvas,
-                x=x,
-                y=y,
-                label="In-Key" if diatonic_lock else "Tilt Maj/Min",
-                action_id="toggle_diatonic",
-                hitboxes=hitboxes,
-                mouse_xy=mouse_xy,
-                active_gold=diatonic_lock,
+        # Scale-Snap vs Glide (in Theremin) OR In-Key vs Tilt Maj/Min (in Chords)
+        if is_theremin:
+            x = (
+                self._draw_pill_button(
+                    canvas,
+                    x=x,
+                    y=y,
+                    label="Scale-Snap" if theremin_snap else "Glide",
+                    action_id="toggle_theremin_snap",
+                    hitboxes=hitboxes,
+                    mouse_xy=mouse_xy,
+                    active_gold=theremin_snap,
+                    height=row1_h,
+                )
+                + gap
             )
-            + gap
-        )
+        else:
+            x = (
+                self._draw_pill_button(
+                    canvas,
+                    x=x,
+                    y=y,
+                    label="In-Key" if diatonic_lock else "Tilt Maj/Min",
+                    action_id="toggle_diatonic",
+                    hitboxes=hitboxes,
+                    mouse_xy=mouse_xy,
+                    active_gold=diatonic_lock,
+                    height=row1_h,
+                )
+                + gap
+            )
 
         # Live Volume group: [-] [Vol 75% / Hand Y] [+]
         vol_pct = round(clamp_unit(master_volume) * 100.0)
@@ -804,6 +1076,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 pad_x=8,
+                height=row1_h,
             )
             + 2
         )
@@ -818,6 +1091,7 @@ class GestureSynthHud:
                 mouse_xy=mouse_xy,
                 active_gold=(vol_dynamic or show_vol_toast),
                 pad_x=9,
+                height=row1_h,
             )
             + 2
         )
@@ -831,6 +1105,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 pad_x=8,
+                height=row1_h,
             )
             + gap
         )
@@ -846,6 +1121,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=flt_dynamic,
+                height=row1_h,
             )
             + gap
         )
@@ -860,7 +1136,515 @@ class GestureSynthHud:
             hitboxes=hitboxes,
             mouse_xy=mouse_xy,
             active_gold=show_guide,
+            height=row1_h,
         )
+
+        # Row 2 — Songbook, Recorder & Output Routing
+        rx = 18
+        rx = (
+            self._draw_pill_button(
+                canvas,
+                x=rx,
+                y=row2_y,
+                label="Songs",
+                action_id="toggle_songs",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=(show_songbook or has_active_song),
+                pad_x=11,
+                height=row2_h,
+            )
+            + gap
+        )
+        if not is_theremin:
+            rec_label = (
+                f"\u25a0 Stop ({recorded_count})"
+                if recording_active
+                else "\u25cf Rec"
+            )
+            rx = (
+                self._draw_pill_button(
+                    canvas,
+                    x=rx,
+                    y=row2_y,
+                    label=rec_label,
+                    action_id="toggle_rec",
+                    hitboxes=hitboxes,
+                    mouse_xy=mouse_xy,
+                    active_gold=recording_active,
+                    pad_x=10,
+                    height=row2_h,
+                )
+                + gap
+            )
+        rx = (
+            self._draw_pill_button(
+                canvas,
+                x=rx,
+                y=row2_y,
+                label=sf2_label,
+                action_id="toggle_sf2_menu",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=show_sf2_menu,
+                pad_x=10,
+                height=row2_h,
+            )
+            + gap
+        )
+        rx = (
+            self._draw_pill_button(
+                canvas,
+                x=rx,
+                y=row2_y,
+                label=midi_label,
+                action_id="cycle_midi",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=midi_active,
+                pad_x=10,
+                height=row2_h,
+            )
+            + gap
+        )
+        self._draw_pill_button(
+            canvas,
+            x=rx,
+            y=row2_y,
+            label="Synth Audio: On" if local_audio_enabled else "Synth Audio: Off",
+            action_id="toggle_local_audio",
+            hitboxes=hitboxes,
+            mouse_xy=mouse_xy,
+            active_gold=local_audio_enabled,
+            pad_x=10,
+            height=row2_h,
+        )
+
+    def _draw_practice_strip(
+        self,
+        canvas: np.ndarray,
+        *,
+        practice: PracticeSnapshot,
+        hitboxes: list[HitBox],
+        mouse_xy: tuple[int, int],
+    ) -> None:
+        _, w = canvas.shape[:2]
+        strip_w = min(w - 380, 648)
+        if strip_w < 380:
+            strip_w = min(w - 40, 560)
+        strip_h = 98
+        sx = (w - strip_w) // 2
+        sy = 86
+
+        panel = self._get_pill_bgra(
+            strip_w,
+            strip_h,
+            fill_bgr=(16, 19, 28),
+            alpha_u8=204,
+            border_rgba=(95, 235, 160, 195)
+            if practice.is_matching
+            else (245, 204, 118, 155),
+            radius=14,
+        )
+        _blit_bgra_sprite(canvas, panel, sx, sy)
+
+        # Header line: Song Title + Section + Key + BPM
+        short_title = practice.song.title
+        if len(short_title) > 28:
+            short_title = short_title[:27].rstrip() + "\u2026"
+        head_txt = (
+            f"{short_title}  \u00b7  {practice.current_step.section}  \u00b7  "
+            f"Key {practice.song.key}  \u00b7  {practice.effective_bpm} BPM"
+        )
+        head_sp = self._get_text_sprite(
+            head_txt, "pill", (236, 240, 248, 235), shadow=False
+        )
+        _blit_bgra_sprite(canvas, head_sp, sx + 14, sy + 7)
+
+        # Right-aligned Practice Mode + Speed + Stop mini-pills
+        btn_y = sy + 6
+        stop_x = sx + strip_w - 34
+        self._draw_pill_button(
+            canvas,
+            x=stop_x,
+            y=btn_y,
+            label="\u00d7",
+            action_id="stop_song",
+            hitboxes=hitboxes,
+            mouse_xy=mouse_xy,
+            pad_x=8,
+            height=24,
+        )
+        cur_right = stop_x - 5
+        if practice.mode == "Tempo":
+            spd_pct = round(practice.tempo_multiplier * 100.0)
+            spd_lbl = f"{spd_pct}%"
+            spd_sp = self._get_text_sprite(
+                spd_lbl, "pill", (255, 226, 140, 255), shadow=False
+            )
+            spd_w = spd_sp.shape[1] + 14
+            self._draw_pill_button(
+                canvas,
+                x=cur_right - spd_w,
+                y=btn_y,
+                label=spd_lbl,
+                action_id="cycle_tempo_speed",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=True,
+                pad_x=7,
+                height=24,
+            )
+            cur_right -= spd_w + 4
+
+        mode_lbl = practice.mode
+        mode_sp = self._get_text_sprite(
+            mode_lbl, "pill", (255, 226, 140, 255), shadow=False
+        )
+        mode_w = mode_sp.shape[1] + 16
+        self._draw_pill_button(
+            canvas,
+            x=cur_right - mode_w,
+            y=btn_y,
+            label=mode_lbl,
+            action_id="toggle_practice_mode",
+            hitboxes=hitboxes,
+            mouse_xy=mouse_xy,
+            active_gold=True,
+            pad_x=8,
+            height=24,
+        )
+
+        # Middle row: Current target chord (Gold -> Emerald Green on match) + upcoming 3 chords
+        row_y = sy + 35
+        cx = sx + 14
+        target_lbl = f"{practice.current_step.symbol}  ({practice.current_step.roman})"
+        t_rgba = (
+            (180, 255, 210, 255)
+            if practice.is_matching
+            else (255, 228, 138, 255)
+        )
+        t_sp = self._get_text_sprite(target_lbl, "guide_head", t_rgba, shadow=False)
+        t_bw = max(92, t_sp.shape[1] + 24)
+        t_bh = 30
+        t_bg = self._get_pill_bgra(
+            t_bw,
+            t_bh,
+            fill_bgr=(34, 78, 48) if practice.is_matching else (28, 34, 48),
+            alpha_u8=235,
+            border_rgba=(95, 245, 160, 245)
+            if practice.is_matching
+            else (255, 214, 122, 235),
+            radius=9,
+        )
+        _blit_bgra_sprite(canvas, t_bg, cx, row_y)
+        _blit_bgra_sprite(
+            canvas,
+            t_sp,
+            cx + (t_bw - t_sp.shape[1]) // 2,
+            row_y + (t_bh - t_sp.shape[0]) // 2,
+        )
+
+        # Progress bar (250ms hold fill or BPM beat fill) under target badge
+        prog_w = max(4, round((t_bw - 8) * clamp_unit(practice.progress)))
+        prog_col = (120, 245, 165) if practice.is_matching else (120, 205, 255)
+        cv2.line(
+            canvas,
+            (cx + 4, row_y + t_bh - 3),
+            (cx + 4 + prog_w, row_y + t_bh - 3),
+            prog_col,
+            2,
+            cv2.LINE_AA,
+        )
+        cx += t_bw + 10
+
+        for up_step in practice.upcoming_steps:
+            arr_sp = self._get_text_sprite(
+                "\u2192", "pill", (165, 175, 195, 190), shadow=False
+            )
+            _blit_bgra_sprite(canvas, arr_sp, cx, row_y + 5)
+            cx += arr_sp.shape[1] + 6
+
+            u_lbl = f"{up_step.symbol} \u00b7 {up_step.roman}"
+            u_sp = self._get_text_sprite(
+                u_lbl, "pill", (215, 222, 235, 215), shadow=False
+            )
+            u_bw = u_sp.shape[1] + 18
+            if cx + u_bw > sx + strip_w - 12:
+                break
+            u_bg = self._get_pill_bgra(
+                u_bw,
+                26,
+                fill_bgr=(24, 27, 38),
+                alpha_u8=175,
+                border_rgba=(95, 102, 122, 145),
+                radius=8,
+            )
+            _blit_bgra_sprite(canvas, u_bg, cx, row_y + 2)
+            _blit_bgra_sprite(
+                canvas,
+                u_sp,
+                cx + 9,
+                row_y + 2 + (26 - u_sp.shape[0]) // 2,
+            )
+            cx += u_bw + 8
+
+        # Bottom line: Plain-English Hand Cue
+        cue_rgba = (
+            (155, 252, 195, 255)
+            if practice.is_matching
+            else (255, 226, 148, 245)
+        )
+        cue_sp = self._get_text_sprite(
+            practice.hand_cue, "pill", cue_rgba, shadow=False
+        )
+        _blit_bgra_sprite(canvas, cue_sp, sx + 14, sy + 69)
+
+    def _draw_songbook_drawer(
+        self,
+        canvas: np.ndarray,
+        *,
+        songs: Sequence[SongSpec],
+        active_song_id: str | None,
+        page: int,
+        hitboxes: list[HitBox],
+        mouse_xy: tuple[int, int],
+    ) -> None:
+        h, w = canvas.shape[:2]
+        dw = min(w - 48, 590)
+        dh = min(h - 140, 466)
+        dx = 18
+        dy = 86
+
+        bg = self._get_pill_bgra(
+            dw,
+            dh,
+            fill_bgr=(14, 16, 24),
+            alpha_u8=236,
+            border_rgba=(245, 205, 120, 175),
+            radius=16,
+        )
+        _blit_bgra_sprite(canvas, bg, dx, dy)
+
+        title_sp = self._get_text_sprite(
+            "Conduct Songbook", "guide_head", (255, 226, 142, 255), shadow=False
+        )
+        _blit_bgra_sprite(canvas, title_sp, dx + 16, dy + 12)
+
+        # Header action buttons: [+ Import] [Stop] [Close]
+        bx = dx + dw - 14
+        for act_id, lbl, gold in (
+            ("toggle_songs", "Close", False),
+            ("stop_song", "Stop", False),
+            ("import_chordpro", "+ Import", True),
+        ):
+            sp = self._get_text_sprite(
+                lbl,
+                "pill",
+                (255, 226, 140, 255) if gold else (236, 240, 246, 235),
+                shadow=False,
+            )
+            bw = sp.shape[1] + 18
+            bx -= bw
+            self._draw_pill_button(
+                canvas,
+                x=bx,
+                y=dy + 10,
+                label=lbl,
+                action_id=act_id,
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=gold,
+                pad_x=9,
+                height=26,
+            )
+            bx -= 6
+
+        per_page = 10
+        total_pages = max(1, (len(songs) + per_page - 1) // per_page)
+        clamped_page = max(0, min(total_pages - 1, page))
+        start_i = clamped_page * per_page
+        visible_songs = songs[start_i : start_i + per_page]
+
+        row_y0 = dy + 46
+        row_h = 36
+        for local_i, song in enumerate(visible_songs):
+            song_idx = start_i + local_i
+            ry = row_y0 + local_i * 38
+            rx0 = dx + 12
+            rw = dw - 24
+            rx1 = rx0 + rw
+            ry1 = ry + row_h
+
+            is_active = song.id == active_song_id
+            hovered = rx0 <= mouse_xy[0] <= rx1 and ry <= mouse_xy[1] <= ry1
+            row_bg = self._get_pill_bgra(
+                rw,
+                row_h,
+                fill_bgr=(36, 42, 58)
+                if hovered
+                else ((26, 36, 46) if is_active else (22, 24, 34)),
+                alpha_u8=220 if (hovered or is_active) else 170,
+                border_rgba=(255, 216, 126, 210)
+                if is_active
+                else ((140, 150, 175, 160) if hovered else (68, 74, 92, 120)),
+                radius=9,
+            )
+            _blit_bgra_sprite(canvas, row_bg, rx0, ry)
+
+            badge = song.difficulty
+            left_lbl = f"{song.title}  \u2014  {song.artist}"
+            if len(left_lbl) > 46:
+                left_lbl = left_lbl[:45].rstrip() + "\u2026"
+            meta_lbl = f"{badge}  \u00b7  Key {song.key}  \u00b7  {song.bpm} BPM"
+
+            l_sp = self._get_text_sprite(
+                left_lbl,
+                "pill",
+                (255, 232, 148, 255) if is_active else (242, 245, 252, 245),
+                shadow=False,
+            )
+            m_sp = self._get_text_sprite(
+                meta_lbl,
+                "pill",
+                (172, 232, 198, 235)
+                if song.difficulty == "Tutorial"
+                else (185, 194, 212, 215),
+                shadow=False,
+            )
+            _blit_bgra_sprite(canvas, l_sp, rx0 + 12, ry + (row_h - l_sp.shape[0]) // 2)
+            _blit_bgra_sprite(
+                canvas,
+                m_sp,
+                rx1 - 12 - m_sp.shape[1],
+                ry + (row_h - m_sp.shape[0]) // 2,
+            )
+            hitboxes.append(HitBox(f"select_song_{song_idx}", rx0, ry, rx1, ry1))
+
+        if total_pages > 1:
+            fy = dy + dh - 32
+            self._draw_pill_button(
+                canvas,
+                x=dx + 14,
+                y=fy,
+                label="\u2039 Prev",
+                action_id="songs_prev_page",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                pad_x=9,
+                height=24,
+            )
+            self._draw_pill_button(
+                canvas,
+                x=dx + 88,
+                y=fy,
+                label="Next \u203a",
+                action_id="songs_next_page",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                pad_x=9,
+                height=24,
+            )
+
+    def _draw_sf2_drawer(
+        self,
+        canvas: np.ndarray,
+        *,
+        soundfonts: Sequence[Path],
+        active_sf2_path: Path | None,
+        hitboxes: list[HitBox],
+        mouse_xy: tuple[int, int],
+    ) -> None:
+        dw = 456
+        visible = soundfonts[:8]
+        dh = max(140, 56 + len(visible) * 38 + 14)
+        dx = 18
+        dy = 86
+
+        bg = self._get_pill_bgra(
+            dw,
+            dh,
+            fill_bgr=(14, 16, 24),
+            alpha_u8=236,
+            border_rgba=(245, 205, 120, 175),
+            radius=16,
+        )
+        _blit_bgra_sprite(canvas, bg, dx, dy)
+
+        t_sp = self._get_text_sprite(
+            "SoundFont (.sf2) Banks", "guide_head", (255, 226, 142, 255), shadow=False
+        )
+        _blit_bgra_sprite(canvas, t_sp, dx + 16, dy + 12)
+
+        bx = dx + dw - 14
+        for act_id, lbl, gold in (
+            ("toggle_sf2_menu", "Close", False),
+            ("browse_sf2", "+ Load .sf2\u2026", True),
+        ):
+            sp = self._get_text_sprite(
+                lbl,
+                "pill",
+                (255, 226, 140, 255) if gold else (236, 240, 246, 235),
+                shadow=False,
+            )
+            bw = sp.shape[1] + 18
+            bx -= bw
+            self._draw_pill_button(
+                canvas,
+                x=bx,
+                y=dy + 10,
+                label=lbl,
+                action_id=act_id,
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=gold,
+                pad_x=9,
+                height=26,
+            )
+            bx -= 6
+
+        for idx, sf_path in enumerate(visible):
+            ry = dy + 46 + idx * 38
+            rx0 = dx + 12
+            rw = dw - 24
+            rx1 = rx0 + rw
+            ry1 = ry + 34
+            is_active = active_sf2_path is not None and sf_path == active_sf2_path
+            hovered = rx0 <= mouse_xy[0] <= rx1 and ry <= mouse_xy[1] <= ry1
+            row_bg = self._get_pill_bgra(
+                rw,
+                34,
+                fill_bgr=(36, 42, 58)
+                if hovered
+                else ((26, 36, 46) if is_active else (22, 24, 34)),
+                alpha_u8=220 if (hovered or is_active) else 170,
+                border_rgba=(255, 216, 126, 210)
+                if is_active
+                else ((140, 150, 175, 160) if hovered else (68, 74, 92, 120)),
+                radius=9,
+            )
+            _blit_bgra_sprite(canvas, row_bg, rx0, ry)
+
+            name_lbl = sf_path.name
+            if len(name_lbl) > 36:
+                name_lbl = name_lbl[:35].rstrip() + "\u2026"
+            size_mb = sf_path.stat().st_size / (1024.0 * 1024.0) if sf_path.is_file() else 0.0
+            meta_lbl = f"{size_mb:.1f} MB"
+
+            l_sp = self._get_text_sprite(
+                name_lbl,
+                "pill",
+                (255, 232, 148, 255) if is_active else (242, 245, 252, 245),
+                shadow=False,
+            )
+            m_sp = self._get_text_sprite(
+                meta_lbl, "pill", (185, 194, 212, 215), shadow=False
+            )
+            _blit_bgra_sprite(canvas, l_sp, rx0 + 12, ry + (34 - l_sp.shape[0]) // 2)
+            _blit_bgra_sprite(
+                canvas, m_sp, rx1 - 12 - m_sp.shape[1], ry + (34 - m_sp.shape[0]) // 2
+            )
+            hitboxes.append(HitBox(f"select_sf2_{idx}", rx0, ry, rx1, ry1))
 
     def _draw_top_right_presets(
         self,
@@ -981,7 +1765,7 @@ class GestureSynthHud:
 
         draw.text(
             (32, 24),
-            "How to Play Gesture Synth",
+            "How to Play Conduct",
             font=self._font_guide_title,
             fill=(255, 226, 142, 255),
         )
@@ -1037,7 +1821,7 @@ class GestureSynthHud:
         draw.line((32, foot_y - 12, card_w - 32, foot_y - 12), fill=(255, 255, 255, 32), width=1)
         draw.text(
             (32, foot_y),
-            "Keys:  [ / ] Key   \u2022   1\u20137 Presets   \u2022   \u2212 / + Volume   \u2022   m 1-Hand   \u2022   Click or press Space / ? to close",
+            "Keys:  [ / ] Key  \u2022  1\u20137 Presets  \u2022  t Theremin  \u2022  k Snap/Glide  \u2022  m 1-Hand  \u2022  Click or Space / ? to close",
             font=self._font_guide_body,
             fill=(255, 224, 145, 235),
         )
@@ -1048,7 +1832,11 @@ class GestureSynthHud:
         return bgra_arr
 
     def _draw_guide_overlay(
-        self, canvas: np.ndarray, *, hitboxes: list[HitBox]
+        self,
+        canvas: np.ndarray,
+        *,
+        hitboxes: list[HitBox],
+        mouse_xy: tuple[int, int] = (-1, -1),
     ) -> None:
         h, w = canvas.shape[:2]
         card_w = min(w - 64, 930)
@@ -1060,6 +1848,25 @@ class GestureSynthHud:
 
         card_bgra = self._get_guide_card_bgra(card_w, card_h)
         _blit_bgra_sprite(canvas, card_bgra, cx, cy)
+
+        # Prominent 1-click Avril Lavigne Starter Tutorial CTA at top-right of the guide card!
+        cta_label = "Start Tutorial (Complicated) \u2192"
+        cta_sp = self._get_text_sprite(
+            cta_label, "pill", (255, 232, 148, 255), shadow=False
+        )
+        cta_w = cta_sp.shape[1] + 28
+        self._draw_pill_button(
+            canvas,
+            x=cx + card_w - 30 - cta_w,
+            y=cy + 20,
+            label=cta_label,
+            action_id="start_tutorial",
+            hitboxes=hitboxes,
+            mouse_xy=mouse_xy,
+            active_gold=True,
+            pad_x=14,
+            height=34,
+        )
         hitboxes.append(HitBox("dismiss_guide", cx, cy, cx + card_w, cy + card_h))
 
     def _draw_compact_inspector(
@@ -1079,4 +1886,4 @@ class GestureSynthHud:
             f"Track {infer_fps:4.0f} fps  \u00b7  Vol {vol_pct}%  \u00b7  MIDI [{notes_txt}]"
         )
         sp = self._get_text_sprite(info, "pill", (185, 225, 200, 225), shadow=True)
-        _blit_bgra_sprite(canvas, sp, 22, 58)
+        _blit_bgra_sprite(canvas, sp, 22, 86)

@@ -1,15 +1,19 @@
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use midir::MidiOutputConnection;
 use rosc::{decoder, encoder, OscMessage, OscPacket, OscType};
 use rtrb::{Consumer, Producer};
 
-use crate::engine::{DEFAULT_CHORD_VELOCITY, MAX_CHORD_NOTES, PRESETS};
+use crate::engine::{DEFAULT_CHORD_VELOCITY, DEFAULT_LEAD_VELOCITY, MAX_CHORD_NOTES, PRESETS};
 use crate::filter::sanitize_unit;
+use crate::midi::{connect_sorted_midi_port, MidiOutEngine};
 
 /// Localhost-only inbound OSC command port (`127.0.0.1:9000`).
 pub const DEFAULT_OSC_IN_PORT: u16 = 9000;
@@ -35,11 +39,34 @@ pub enum SynthCommand {
         len: u8,
         velocity: i32,
     },
+    Strum {
+        velocity: u8,
+        up_stroke: bool,
+    },
+    ArpNote {
+        note: u8,
+        velocity: u8,
+        duration_ms: u16,
+        companion: bool,
+    },
+    LeadNote(i32),
+    LeadPitch(f32),
+    LeadExpr(f32),
+    LeadVibrato(f32),
     Preset(usize),
     Volume(f32),
     Filter(f32),
+    LocalAudio(bool),
     Panic,
     Quit,
+}
+
+/// Control-plane decoded OSC action (allows off-callback MIDI & SoundFont switches without polluting the RT ring).
+#[derive(Clone, Debug, PartialEq)]
+pub enum OscControlEvent {
+    Synth(SynthCommand),
+    MidiPort(i32),
+    SoundFont(PathBuf),
 }
 
 impl SynthCommand {
@@ -132,24 +159,15 @@ impl WaveformDecimator {
     }
 }
 
-/// Parse a single `OscMessage` at the system boundary into a refined `SynthCommand`.
-pub fn parse_osc_message(msg: &OscMessage) -> Result<SynthCommand, String> {
+/// Parse a single `OscMessage` at the system boundary into a refined `OscControlEvent`.
+pub fn parse_osc_event(msg: &OscMessage) -> Result<OscControlEvent, String> {
     match msg.addr.as_str() {
         "/synth/chord" => {
             let mut notes = [0i32; MAX_CHORD_NOTES];
             let mut count = 0usize;
 
             for arg in msg.args.iter().take(MAX_CHORD_NOTES) {
-                let raw_note = match *arg {
-                    OscType::Int(n) => n,
-                    OscType::Long(n) => i32::try_from(n)
-                        .map_err(|_| format!("/synth/chord note out of i32 range: {n}"))?,
-                    ref other => {
-                        return Err(format!(
-                            "/synth/chord expected int32 MIDI notes, got {other:?}"
-                        ));
-                    }
-                };
+                let raw_note = extract_int_arg(arg, "/synth/chord")?;
                 if !(0..=127).contains(&raw_note) {
                     return Err(format!(
                         "/synth/chord MIDI note {raw_note} out of valid 0..=127 range"
@@ -165,45 +183,151 @@ pub fn parse_osc_message(msg: &OscMessage) -> Result<SynthCommand, String> {
                 DEFAULT_CHORD_VELOCITY
             };
             assert!(count <= MAX_CHORD_NOTES);
-            Ok(SynthCommand::Chord {
+            Ok(OscControlEvent::Synth(SynthCommand::Chord {
                 notes,
                 len: count as u8,
                 velocity,
-            })
+            }))
         }
-        "/synth/volume" => {
-            let raw = extract_single_float(&msg.args, "/synth/volume")?;
-            Ok(SynthCommand::Volume(sanitize_unit(raw)))
-        }
-        "/synth/filter" => {
-            let raw = extract_single_float(&msg.args, "/synth/filter")?;
-            Ok(SynthCommand::Filter(sanitize_unit(raw)))
-        }
-        "/synth/preset" => {
-            if msg.args.len() != 1 {
+        "/synth/strum" => {
+            if msg.args.len() > 2 {
                 return Err(format!(
-                    "/synth/preset expected exactly 1 int32 arg, got {}",
+                    "/synth/strum expected 0..=2 int32 args (velocity, direction), got {}",
                     msg.args.len()
                 ));
             }
-            let raw_idx = match msg.args[0] {
-                OscType::Int(i) => i,
-                OscType::Long(i) => i32::try_from(i)
-                    .map_err(|_| format!("/synth/preset index out of range: {i}"))?,
-                ref other => {
-                    return Err(format!(
-                        "/synth/preset expected int32 in 0..={}, got {other:?}",
-                        PRESETS.len() - 1
-                    ));
-                }
+            let raw_vel = if msg.args.is_empty() {
+                DEFAULT_CHORD_VELOCITY
+            } else {
+                extract_int_arg(&msg.args[0], "/synth/strum")?
             };
+            if !(1..=127).contains(&raw_vel) {
+                return Err(format!("/synth/strum velocity {raw_vel} out of 1..=127"));
+            }
+            let dir = if msg.args.len() == 2 {
+                extract_int_arg(&msg.args[1], "/synth/strum")?
+            } else {
+                1
+            };
+            Ok(OscControlEvent::Synth(SynthCommand::Strum {
+                velocity: raw_vel as u8,
+                up_stroke: dir < 0,
+            }))
+        }
+        "/synth/arp_note" => {
+            if !(3..=4).contains(&msg.args.len()) {
+                return Err(format!(
+                    "/synth/arp_note expected 3 or 4 int32 args (note, vel, duration_ms, [companion]), got {}",
+                    msg.args.len()
+                ));
+            }
+            let note = extract_int_arg(&msg.args[0], "/synth/arp_note")?;
+            let vel = extract_int_arg(&msg.args[1], "/synth/arp_note")?;
+            let dur_ms = extract_int_arg(&msg.args[2], "/synth/arp_note")?;
+            let ch_role = if msg.args.len() == 4 {
+                extract_int_arg(&msg.args[3], "/synth/arp_note")?
+            } else {
+                0
+            };
+            if !(0..=127).contains(&note) {
+                return Err(format!("/synth/arp_note note {note} out of 0..=127"));
+            }
+            if !(1..=127).contains(&vel) {
+                return Err(format!("/synth/arp_note vel {vel} out of 1..=127"));
+            }
+            if !(20..=8000).contains(&dur_ms) {
+                return Err(format!(
+                    "/synth/arp_note duration_ms {dur_ms} out of 20..=8000"
+                ));
+            }
+            Ok(OscControlEvent::Synth(SynthCommand::ArpNote {
+                note: note as u8,
+                velocity: vel as u8,
+                duration_ms: dur_ms as u16,
+                companion: ch_role >= 1,
+            }))
+        }
+        "/synth/volume" => {
+            let raw = extract_single_float(&msg.args, "/synth/volume")?;
+            Ok(OscControlEvent::Synth(SynthCommand::Volume(sanitize_unit(
+                raw,
+            ))))
+        }
+        "/synth/filter" => {
+            let raw = extract_single_float(&msg.args, "/synth/filter")?;
+            Ok(OscControlEvent::Synth(SynthCommand::Filter(sanitize_unit(
+                raw,
+            ))))
+        }
+        "/synth/preset" => {
+            let raw_idx = extract_single_int(&msg.args, "/synth/preset")?;
             if raw_idx < 0 || (raw_idx as usize) >= PRESETS.len() {
                 return Err(format!(
                     "/synth/preset index {raw_idx} out of bounds (expected 0..={})",
                     PRESETS.len() - 1
                 ));
             }
-            Ok(SynthCommand::Preset(raw_idx as usize))
+            Ok(OscControlEvent::Synth(SynthCommand::Preset(
+                raw_idx as usize,
+            )))
+        }
+        "/synth/lead_note" => {
+            let note = extract_single_int(&msg.args, "/synth/lead_note")?;
+            if !(-1..=127).contains(&note) {
+                return Err(format!(
+                    "/synth/lead_note {note} out of bounds (expected -1..=127)"
+                ));
+            }
+            Ok(OscControlEvent::Synth(SynthCommand::LeadNote(note)))
+        }
+        "/synth/lead_pitch" => {
+            let bend = extract_single_float(&msg.args, "/synth/lead_pitch")?;
+            Ok(OscControlEvent::Synth(SynthCommand::LeadPitch(
+                bend.clamp(-1.0, 1.0),
+            )))
+        }
+        "/synth/lead_expr" => {
+            let expr = extract_single_float(&msg.args, "/synth/lead_expr")?;
+            Ok(OscControlEvent::Synth(SynthCommand::LeadExpr(
+                sanitize_unit(expr),
+            )))
+        }
+        "/synth/lead_vibrato" => {
+            let vib = extract_single_float(&msg.args, "/synth/lead_vibrato")?;
+            Ok(OscControlEvent::Synth(SynthCommand::LeadVibrato(
+                sanitize_unit(vib),
+            )))
+        }
+        "/synth/local_audio" => {
+            let flag = extract_single_int(&msg.args, "/synth/local_audio")?;
+            Ok(OscControlEvent::Synth(SynthCommand::LocalAudio(flag != 0)))
+        }
+        "/synth/midi_port" => {
+            let port_idx = extract_single_int(&msg.args, "/synth/midi_port")?;
+            if !(-1..=64).contains(&port_idx) {
+                return Err(format!(
+                    "/synth/midi_port index {port_idx} out of bounds (-1..=64)"
+                ));
+            }
+            Ok(OscControlEvent::MidiPort(port_idx))
+        }
+        "/synth/soundfont" => {
+            if msg.args.len() != 1 {
+                return Err(format!(
+                    "/synth/soundfont expected 1 string path arg, got {}",
+                    msg.args.len()
+                ));
+            }
+            let raw_path = match &msg.args[0] {
+                OscType::String(s) => s.trim(),
+                other => {
+                    return Err(format!("/synth/soundfont expected string, got {other:?}"));
+                }
+            };
+            if raw_path.is_empty() || raw_path.len() > 1024 {
+                return Err("/synth/soundfont path empty or exceeds 1024 chars".to_string());
+            }
+            Ok(OscControlEvent::SoundFont(PathBuf::from(raw_path)))
         }
         "/synth/panic" => {
             if !msg.args.is_empty() {
@@ -212,7 +336,7 @@ pub fn parse_osc_message(msg: &OscMessage) -> Result<SynthCommand, String> {
                     msg.args.len()
                 ));
             }
-            Ok(SynthCommand::Panic)
+            Ok(OscControlEvent::Synth(SynthCommand::Panic))
         }
         "/synth/quit" => {
             if !msg.args.is_empty() {
@@ -221,10 +345,28 @@ pub fn parse_osc_message(msg: &OscMessage) -> Result<SynthCommand, String> {
                     msg.args.len()
                 ));
             }
-            Ok(SynthCommand::Quit)
+            Ok(OscControlEvent::Synth(SynthCommand::Quit))
         }
         unknown => Err(format!("Unsupported OSC address '{unknown}'")),
     }
+}
+
+fn extract_int_arg(arg: &OscType, addr: &str) -> Result<i32, String> {
+    match *arg {
+        OscType::Int(i) => Ok(i),
+        OscType::Long(i) => i32::try_from(i).map_err(|_| format!("{addr} int out of range: {i}")),
+        ref other => Err(format!("{addr} expected int32, got {other:?}")),
+    }
+}
+
+fn extract_single_int(args: &[OscType], addr: &str) -> Result<i32, String> {
+    if args.len() != 1 {
+        return Err(format!(
+            "{addr} expected exactly 1 int32 arg, got {}",
+            args.len()
+        ));
+    }
+    extract_int_arg(&args[0], addr)
 }
 
 fn extract_single_float(args: &[OscType], addr: &str) -> Result<f32, String> {
@@ -248,23 +390,23 @@ fn extract_single_float(args: &[OscType], addr: &str) -> Result<f32, String> {
     Ok(val)
 }
 
-/// Decode a raw UDP datagram into bounded `SynthCommand`s (enforcing explicit bundle recursion depth).
-pub fn decode_datagram_commands(
+/// Decode a raw UDP datagram into bounded `OscControlEvent`s (enforcing explicit bundle recursion depth).
+pub fn decode_datagram_events(
     datagram: &[u8],
-    out: &mut [Option<SynthCommand>; MAX_MESSAGES_PER_DATAGRAM],
+    out: &mut [Option<OscControlEvent>; MAX_MESSAGES_PER_DATAGRAM],
 ) -> Result<usize, String> {
     let (_, packet) =
         decoder::decode_udp(datagram).map_err(|e| format!("Malformed OSC datagram: {e}"))?;
     let mut written = 0usize;
-    collect_packet_commands(&packet, 0, out, &mut written)?;
+    collect_packet_events(&packet, 0, out, &mut written)?;
     assert!(written <= MAX_MESSAGES_PER_DATAGRAM);
     Ok(written)
 }
 
-fn collect_packet_commands(
+fn collect_packet_events(
     packet: &OscPacket,
     depth: usize,
-    out: &mut [Option<SynthCommand>; MAX_MESSAGES_PER_DATAGRAM],
+    out: &mut [Option<OscControlEvent>; MAX_MESSAGES_PER_DATAGRAM],
     written: &mut usize,
 ) -> Result<(), String> {
     if depth > MAX_OSC_BUNDLE_DEPTH {
@@ -278,8 +420,8 @@ fn collect_packet_commands(
 
     match packet {
         OscPacket::Message(msg) => {
-            let cmd = parse_osc_message(msg)?;
-            out[*written] = Some(cmd);
+            let ev = parse_osc_event(msg)?;
+            out[*written] = Some(ev);
             *written += 1;
             Ok(())
         }
@@ -288,7 +430,7 @@ fn collect_packet_commands(
                 if *written >= MAX_MESSAGES_PER_DATAGRAM {
                     break;
                 }
-                collect_packet_commands(item, depth + 1, out, written)?;
+                collect_packet_events(item, depth + 1, out, written)?;
             }
             Ok(())
         }
@@ -307,37 +449,71 @@ pub fn bind_localhost_udp(port: u16) -> Result<UdpSocket, String> {
     let socket = UdpSocket::bind(bind_addr)
         .map_err(|e| format!("Failed binding UDP socket to {bind_addr}: {e}"))?;
     socket
-        .set_read_timeout(Some(Duration::from_millis(25)))
+        .set_read_timeout(Some(Duration::from_millis(20)))
         .map_err(|e| format!("Failed configuring read timeout on {bind_addr}: {e}"))?;
     Ok(socket)
 }
 
-/// Poll `socket` for one read window (waking immediately on packet arrival, or after 25 ms timeout
-/// so the supervisor loop can check `running` and `stream_invalidated`).
+/// Poll `socket` for one read window, pushing real-time audio commands across `cmd_tx`
+/// and mirroring MIDI output events strictly OFF the audio thread via `midi_out`.
 pub fn poll_osc_socket_once(
     socket: &UdpSocket,
     cmd_tx: &mut Producer<SynthCommand>,
+    midi_out: &mut MidiOutEngine<MidiOutputConnection>,
+    sf_req_tx: &SyncSender<PathBuf>,
     running: &AtomicBool,
 ) {
+    let timeout_ms = if midi_out.has_pending_strum() { 4 } else { 20 };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+
     let mut recv_buf = [0u8; MAX_UDP_PACKET_BYTES];
-    let mut parsed_cmds: [Option<SynthCommand>; MAX_MESSAGES_PER_DATAGRAM] =
-        [None; MAX_MESSAGES_PER_DATAGRAM];
+    let mut fixed_evs: [Option<OscControlEvent>; MAX_MESSAGES_PER_DATAGRAM] =
+        std::array::from_fn(|_| None);
 
     match socket.recv_from(&mut recv_buf) {
         Ok((len, src_addr)) => {
             if !src_addr.ip().is_loopback() {
+                midi_out.tick_strum(Instant::now());
                 return;
             }
             let slice = &recv_buf[..len.min(MAX_UDP_PACKET_BYTES)];
-            match decode_datagram_commands(slice, &mut parsed_cmds) {
+            match decode_datagram_events(slice, &mut fixed_evs) {
                 Ok(count) => {
-                    for item in parsed_cmds.iter_mut().take(count) {
-                        if let Some(cmd) = item.take() {
-                            if cmd == SynthCommand::Quit {
-                                let _ = cmd_tx.push(SynthCommand::Panic);
-                                running.store(false, Ordering::SeqCst);
-                            } else {
-                                let _ = cmd_tx.push(cmd);
+                    let now = Instant::now();
+                    for item in fixed_evs.iter_mut().take(count) {
+                        let Some(ev) = item.take() else {
+                            continue;
+                        };
+                        match ev {
+                            OscControlEvent::MidiPort(port_idx) => {
+                                if port_idx < 0 {
+                                    midi_out.attach_sink(None);
+                                } else {
+                                    match connect_sorted_midi_port(port_idx as usize) {
+                                        Ok((conn, name)) => {
+                                            midi_out.attach_sink(Some(conn));
+                                            eprintln!(
+                                                "[midi-out] Connected to port [{port_idx}] '{name}'"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            midi_out.attach_sink(None);
+                                            eprintln!("[midi-out] {err}");
+                                        }
+                                    }
+                                }
+                            }
+                            OscControlEvent::SoundFont(sf_path) => {
+                                let _ = sf_req_tx.try_send(sf_path);
+                            }
+                            OscControlEvent::Synth(cmd) => {
+                                apply_synth_cmd_to_midi(midi_out, cmd, now);
+                                if cmd == SynthCommand::Quit {
+                                    let _ = cmd_tx.push(SynthCommand::Panic);
+                                    running.store(false, Ordering::SeqCst);
+                                } else {
+                                    let _ = cmd_tx.push(cmd);
+                                }
                             }
                         }
                     }
@@ -357,6 +533,51 @@ pub fn poll_osc_socket_once(
                 thread::sleep(Duration::from_millis(10));
             }
         },
+    }
+
+    midi_out.tick_strum(Instant::now());
+}
+
+fn apply_synth_cmd_to_midi(
+    midi_out: &mut MidiOutEngine<MidiOutputConnection>,
+    cmd: SynthCommand,
+    now: Instant,
+) {
+    match cmd {
+        SynthCommand::Chord {
+            notes,
+            len,
+            velocity,
+        } => {
+            let n = (len as usize).min(MAX_CHORD_NOTES);
+            midi_out.set_chord(&notes[..n], velocity, now);
+        }
+        SynthCommand::Strum {
+            velocity,
+            up_stroke,
+        } => {
+            midi_out.strum_held_chord(velocity, up_stroke, now);
+        }
+        SynthCommand::ArpNote {
+            note,
+            velocity,
+            duration_ms,
+            companion,
+        } => {
+            midi_out.trigger_arp_note(note, velocity, duration_ms, companion, now);
+        }
+        SynthCommand::LeadNote(note) => {
+            let vel = if note >= 0 { DEFAULT_LEAD_VELOCITY } else { 0 };
+            midi_out.set_lead_note(note, vel);
+        }
+        SynthCommand::LeadPitch(bend) => midi_out.set_pitch_bend(bend),
+        SynthCommand::LeadExpr(expr) => midi_out.set_expression(expr),
+        SynthCommand::LeadVibrato(vib) => midi_out.set_vibrato(vib),
+        SynthCommand::Preset(idx) => midi_out.set_preset(idx),
+        SynthCommand::Volume(vol) => midi_out.set_volume(vol),
+        SynthCommand::Filter(flt) => midi_out.set_filter(flt),
+        SynthCommand::LocalAudio(_) => {}
+        SynthCommand::Panic | SynthCommand::Quit => midi_out.all_notes_off(),
     }
 }
 
@@ -443,12 +664,16 @@ mod tests {
             args: vec![OscType::Int(60), OscType::Int(64), OscType::Int(67)],
         });
         let raw = encoder::encode(&chord_pkt).expect("encode chord");
-        let mut out = [None; MAX_MESSAGES_PER_DATAGRAM];
-        let count = decode_datagram_commands(&raw, &mut out).expect("decode chord");
+        let mut out: [Option<OscControlEvent>; MAX_MESSAGES_PER_DATAGRAM] =
+            std::array::from_fn(|_| None);
+        let count = decode_datagram_events(&raw, &mut out).expect("decode chord");
         assert_eq!(count, 1);
         assert_eq!(
             out[0],
-            Some(SynthCommand::chord(&[60, 64, 67], DEFAULT_CHORD_VELOCITY))
+            Some(OscControlEvent::Synth(SynthCommand::chord(
+                &[60, 64, 67],
+                DEFAULT_CHORD_VELOCITY
+            )))
         );
 
         // Empty /synth/chord => release all (velocity 0, len 0)
@@ -457,45 +682,133 @@ mod tests {
             args: vec![],
         });
         let mute_raw = encoder::encode(&mute_pkt).expect("encode empty chord");
-        let count = decode_datagram_commands(&mute_raw, &mut out).expect("decode empty chord");
+        let count = decode_datagram_events(&mute_raw, &mut out).expect("decode empty chord");
         assert_eq!(count, 1);
-        assert_eq!(out[0], Some(SynthCommand::chord(&[], 0)));
+        assert_eq!(
+            out[0],
+            Some(OscControlEvent::Synth(SynthCommand::chord(&[], 0)))
+        );
 
         // Out-of-bounds preset must be rejected at the boundary
         let bad_preset = OscMessage {
             addr: "/synth/preset".to_string(),
             args: vec![OscType::Int(9)],
         };
-        assert!(parse_osc_message(&bad_preset).is_err());
+        assert!(parse_osc_event(&bad_preset).is_err());
 
-        // Valid preset, volume, filter, and panic
+        // Valid preset, volume, filter, midi_port, local_audio, and panic
         assert_eq!(
-            parse_osc_message(&OscMessage {
+            parse_osc_event(&OscMessage {
                 addr: "/synth/preset".to_string(),
                 args: vec![OscType::Int(3)],
             }),
-            Ok(SynthCommand::Preset(3))
+            Ok(OscControlEvent::Synth(SynthCommand::Preset(3)))
         );
         assert_eq!(
-            parse_osc_message(&OscMessage {
+            parse_osc_event(&OscMessage {
+                addr: "/synth/midi_port".to_string(),
+                args: vec![OscType::Int(0)],
+            }),
+            Ok(OscControlEvent::MidiPort(0))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/local_audio".to_string(),
+                args: vec![OscType::Int(0)],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::LocalAudio(false)))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
                 addr: "/synth/volume".to_string(),
                 args: vec![OscType::Float(1.5)],
             }),
-            Ok(SynthCommand::Volume(1.0))
+            Ok(OscControlEvent::Synth(SynthCommand::Volume(1.0)))
         );
         assert_eq!(
-            parse_osc_message(&OscMessage {
+            parse_osc_event(&OscMessage {
                 addr: "/synth/filter".to_string(),
                 args: vec![OscType::Float(0.25)],
             }),
-            Ok(SynthCommand::Filter(0.25))
+            Ok(OscControlEvent::Synth(SynthCommand::Filter(0.25)))
         );
         assert_eq!(
-            parse_osc_message(&OscMessage {
+            parse_osc_event(&OscMessage {
                 addr: "/synth/panic".to_string(),
                 args: vec![],
             }),
-            Ok(SynthCommand::Panic)
+            Ok(OscControlEvent::Synth(SynthCommand::Panic))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/lead_note".to_string(),
+                args: vec![OscType::Int(72)],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::LeadNote(72)))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/lead_note".to_string(),
+                args: vec![OscType::Int(-1)],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::LeadNote(-1)))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/lead_pitch".to_string(),
+                args: vec![OscType::Float(-0.5)],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::LeadPitch(-0.5)))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/lead_expr".to_string(),
+                args: vec![OscType::Float(0.8)],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::LeadExpr(0.8)))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/lead_vibrato".to_string(),
+                args: vec![OscType::Float(0.4)],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::LeadVibrato(0.4)))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/soundfont".to_string(),
+                args: vec![OscType::String("assets/GeneralUser-GS.sf2".to_string())],
+            }),
+            Ok(OscControlEvent::SoundFont(PathBuf::from(
+                "assets/GeneralUser-GS.sf2"
+            )))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/strum".to_string(),
+                args: vec![OscType::Int(72), OscType::Int(-1)],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::Strum {
+                velocity: 72,
+                up_stroke: true,
+            }))
+        );
+        assert_eq!(
+            parse_osc_event(&OscMessage {
+                addr: "/synth/arp_note".to_string(),
+                args: vec![
+                    OscType::Int(62),
+                    OscType::Int(76),
+                    OscType::Int(320),
+                    OscType::Int(1),
+                ],
+            }),
+            Ok(OscControlEvent::Synth(SynthCommand::ArpNote {
+                note: 62,
+                velocity: 76,
+                duration_ms: 320,
+                companion: true,
+            }))
         );
     }
 

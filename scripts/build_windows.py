@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Build a self-contained, zero-dependency portable Windows package (`GestureSynth-Windows-x64.zip`).
+"""Build a self-contained, zero-dependency portable Windows package (`Conduct-Windows-x64.zip`).
 
 Steps performed:
   1. Ensures execution inside `vision/.venv` (where PyInstaller & MediaPipe live).
-  2. Verifies `assets/GeneralUser-GS.sf2` and `assets/hand_landmarker.task`.
+  2. Verifies `assets/GeneralUser-GS.sf2`, `assets/hand_landmarker.task`, and `songs/*.json`.
   3. Compiles `audio-engine` in `--release` mode.
-  4. Generates a multi-resolution Gesture Synth `.ico` icon programmatically with Pillow.
-  5. Packages `run.py` via PyInstaller `--onedir --noconsole --name GestureSynth`,
+  4. Generates a multi-resolution Conduct `.ico` (dark obsidian, glowing magenta wave, gold baton).
+  5. Packages `run.py` via PyInstaller `--onedir --noconsole --name Conduct`,
      collecting `mediapipe` native libraries (`libmediapipe.dll`), OpenCV, Pillow, and `python-osc`.
-  6. Copies `audio-engine.exe`, `assets/`, and `README.txt` into `dist/GestureSynth/`.
-  7. Archives `dist/GestureSynth/` atomically into `dist/GestureSynth-Windows-x64.zip` and prints size + SHA-256.
+  6. Copies `audio-engine.exe`, `assets/`, `songs/`, and `README.txt` into `dist/Conduct/`.
+  7. Smoke-tests `dist/Conduct/Conduct.exe --check` headlessly (verifying assets + songbook + teardown).
+  8. Archives `dist/Conduct/` atomically into `dist/Conduct-Windows-x64.zip` and prints size + SHA-256.
 """
 
 from __future__ import annotations
@@ -28,8 +29,8 @@ import zipfile
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = REPO_ROOT / "build"
 DIST_DIR = REPO_ROOT / "dist"
-APP_NAME = "GestureSynth"
-ZIP_FILENAME = "GestureSynth-Windows-x64.zip"
+APP_NAME = "Conduct"
+ZIP_FILENAME = "Conduct-Windows-x64.zip"
 
 MIN_SF2_BYTES = 20 * 1024 * 1024
 MIN_TASK_BYTES = 5 * 1024 * 1024
@@ -49,63 +50,55 @@ def find_venv_python() -> Path:
 
 
 def generate_app_icon(icon_path: Path) -> Path:
-    """Programmatically render a crisp dark/gold/magenta Gesture Synth `.ico` via Pillow."""
-    from PIL import Image, ImageDraw, ImageFont
+    """Programmatically render a sleek dark/gold/magenta `Conduct` baton + wave `.ico` via Pillow."""
+    from PIL import Image, ImageDraw
 
     size = 256
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # 1. Dark obsidian rounded tile with warm gold rim
+    # 1. Dark obsidian rounded tile with warm brushed-gold rim
     draw.rounded_rectangle(
         (8, 8, size - 9, size - 9),
         radius=54,
-        fill=(16, 18, 28, 255),
-        outline=(255, 220, 130, 235),
+        fill=(14, 16, 26, 255),
+        outline=(255, 218, 128, 240),
         width=6,
     )
 
-    # 2. Glowing magenta-violet oscilloscope wave across lower third
+    # 2. Glowing magenta-violet oscilloscope ribbon across lower third
     pts: list[tuple[float, float]] = []
     for i in range(96):
         u = i / 95.0
         x = 26.0 + u * (size - 52.0)
         taper = 0.5 * (1.0 - math.cos(2.0 * math.pi * u))
-        y = 186.0 - math.sin(u * 4.0 * math.pi) * 24.0 * taper
+        y = 192.0 - math.sin(u * 4.0 * math.pi) * 23.0 * taper
         pts.append((x, y))
 
     draw.line(pts, fill=(195, 55, 185, 135), width=18, joint="curve")
     draw.line(pts, fill=(245, 95, 225, 220), width=9, joint="curve")
-    draw.line(pts, fill=(255, 220, 252, 255), width=4, joint="curve")
+    draw.line(pts, fill=(255, 224, 252, 255), width=4, joint="curve")
 
-    # 3. Three glowing white hand landmark dots forming a subtle arc at top
-    for cx, cy, r in ((82, 58, 8), (128, 44, 9), (174, 58, 8)):
+    # 3. Conductor's arc of glowing landmark stars above baton tip
+    for cx, cy, r in ((68, 72, 6), (104, 48, 7), (148, 44, 7), (186, 60, 8)):
         draw.ellipse(
             (cx - r - 6, cy - r - 6, cx + r + 6, cy + r + 6),
-            fill=(255, 248, 235, 70),
+            fill=(255, 232, 165, 72),
         )
-        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 255, 255, 250))
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 252, 244, 250))
 
-    # 4. Warm gold serif Roman numeral 'V' / chord emblem in center
-    win_fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-    font = None
-    for name in ("georgiab.ttf", "georgia.ttf", "timesbd.ttf", "arialbd.ttf"):
-        try:
-            font = ImageFont.truetype(str(win_fonts / name), size=92)
-            break
-        except OSError:
-            continue
-    if font is None:
-        font = ImageFont.load_default()
-
-    label = "I\u00b7V"
-    bbox = draw.textbbox((0, 0), label, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    tx = (size - tw) // 2 - bbox[0]
-    ty = 108 - th // 2 - bbox[1]
-    draw.text((tx + 2, ty + 4), label, font=font, fill=(6, 8, 14, 180))
-    draw.text((tx, ty), label, font=font, fill=(255, 224, 132, 255))
+    # 4. Sleek diagonal gold conductor's baton with glowing tip
+    bx0, by0 = 64.0, 158.0
+    bx1, by1 = 188.0, 62.0
+    draw.line([(bx0, by0), (bx1, by1)], fill=(255, 205, 105, 95), width=18)
+    draw.line([(bx0, by0), (bx1, by1)], fill=(248, 212, 118, 255), width=8)
+    # Cork/ivory grip at base
+    gx1 = bx0 + (bx1 - bx0) * 0.22
+    gy1 = by0 + (by1 - by0) * 0.22
+    draw.line([(bx0, by0), (gx1, gy1)], fill=(255, 244, 220, 255), width=11)
+    # Brilliant baton tip glow
+    draw.ellipse((bx1 - 14, by1 - 14, bx1 + 14, by1 + 14), fill=(255, 130, 235, 110))
+    draw.ellipse((bx1 - 6, by1 - 6, bx1 + 6, by1 + 6), fill=(255, 255, 255, 255))
 
     icon_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(
@@ -119,55 +112,81 @@ def generate_app_icon(icon_path: Path) -> Path:
 
 def build_readme_text() -> str:
     return """========================================================================
-Gesture Synth — Two-Handed Webcam Chord Instrument (Portable Windows x64)
+Conduct — Webcam Hand-Gesture Chord & Theremin Instrument (Windows x64)
 ========================================================================
 
-QUICK START
------------
-1. IMPORTANT: Extract (unzip) the ENTIRE `GestureSynth` folder first!
-   Do NOT double-click `GestureSynth.exe` from inside a compressed .zip
-   preview window—keep `GestureSynth.exe`, `audio-engine.exe`, `_internal/`,
-   and `assets/` together in the same folder.
+QUICK START (PLAY IN 10 SECONDS)
+--------------------------------
+1. IMPORTANT: Extract (unzip) the ENTIRE `Conduct` folder first!
+   Do NOT double-click `Conduct.exe` from inside a compressed .zip preview
+   window—keep `Conduct.exe`, `audio-engine.exe`, `_internal/`, `assets/`,
+   and `songs/` together in the same folder.
 
-2. Double-click `GestureSynth.exe` to play.
-   No Python, Rust, drivers, or internet connection are required.
+2. Double-click `Conduct.exe` to start playing immediately.
+   No Python, Rust, external drivers, or internet connection are required.
 
 3. Windows SmartScreen Note:
    Because this is an independent unsigned build, Windows may show a blue
    "Windows protected your PC" prompt the first time you open it.
    Click "More info" -> "Run anyway".
 
-HOW TO PLAY
------------
+4. Instant Starter Tutorial (Avril Lavigne — "Complicated"):
+   On first launch, Conduct automatically sets up "Complicated (Starter Tutorial)"
+   in forgiving `Wait-for-Me` mode (`Key: F`, `Clean Guitar`, `1-Hand Mode`).
+   Click "Start Tutorial (Complicated)" (or just raise your Left hand!) and follow
+   the plain-English finger cues at the top of the screen!
+
+HOW TO PLAY CHORDS (`Mode: Chords`)
+-----------------------------------
 Hold your palms facing your webcam:
 
   LEFT HAND (Scale Degree I - VII):
-    * 1 to 5 fingers   -> Chords I, II, III, IV, V
-    * Index + Pinky    -> Chord VI (rock horns)
-    * Index+Pinky+Thumb-> Chord VII
-    * Closed Fist      -> Mute / Silence
+    * 1 to 5 fingers     -> Chords I, II, III, IV, V
+    * Index + Pinky      -> Chord VI (rock horns)
+    * Index+Pinky+Thumb  -> Chord VII
+    * Closed Fist        -> Mute / Silence
     * Press `d` (or click `In-Key`) to unlock free wrist-tilt Major/Minor.
 
-  RIGHT HAND (Voicing & Tone):
-    * 1 finger         -> Root Triad
-    * 2 fingers        -> 1st Inversion (3rd in the bass)
-    * 3 fingers        -> 7th Chord (Maj7 / Min7)
-    * 4 fingers        -> Dom7 (Major) / Dim7 (Minor)
-    * Thumb extended   -> Drop Octave (-8ve)
-    * Tilt wrist       -> Sweep warm-to-bright low-pass tone filter
+  RIGHT HAND (Voicing & Tone — when `2-Hand` mode is active):
+    * 1 finger           -> Root Triad
+    * 2 fingers          -> 1st Inversion (3rd in the bass)
+    * 3 fingers          -> 7th Chord (Maj7 / Min7)
+    * 4 fingers          -> Dom7 (Major) / Dim7 (Minor)
+    * Thumb extended     -> Drop Octave (-8ve)
+    * Tilt wrist         -> Sweep warm-to-bright low-pass tone filter
 
-KEYBOARD & CLICKABLE SHORTCUTS
-------------------------------
-  * `1` - `7`  : Switch instrument preset:
-                   1 Warm Synth      5 Bright Synth
-                   2 Electric Piano  6 Retro Synth
-                   3 Clean Guitar    7 Horns
-                   4 Strings
+HOW TO PLAY THEREMIN SOLO (`Mode: Theremin` — press `t`)
+--------------------------------------------------------
+  * Right Hand Height    -> Continuous 2-octave melody pitch along the right pitch rail
+  * Right Wrist Tilt     -> Expressive vibrato
+  * Left Open Hand       -> Volume / expression swell (close Left fist to silence)
+  * Press `k`            -> Toggle `Scale-Snap` (always in key) vs `Glide` (true Theremin)
+
+SONGBOOK, CHORDPRO IMPORTER, RECORDER, SOUNDFONTS & DAW MIDI
+------------------------------------------------------------
+  * `Songs` (`s`)        : Browse the built-in Avril Lavigne Songbook + warm-ups,
+                           switch between `Wait-for-Me` and `Tempo` (50%-125%),
+                           or click `+ Import` to import `.cho`/`.chopro`/`.txt`
+                           chord sheets (all lyrics are automatically stripped).
+  * `Rec` (`r`)          : Record your own chord progressions to `songs/my_take_NNN.json`.
+  * `SF2` (`u`)          : Hot-swap custom `.sf2` SoundFont banks live with zero clicks!
+                           Drop `.sf2` files in `assets/soundfonts/` or click `+ Load .sf2...`.
+  * `MIDI` (`o`) / `a`   : Send live Channel 1 MIDI chords, strums, CCs & pitch-bend into
+                           FL Studio / Ableton (via `loopMIDI` or Windows 11 MIDI Loopback),
+                           and press `a` (`Synth Audio`) to mute/unmute built-in audio.
+
+KEYBOARD SHORTCUTS SUMMARY
+--------------------------
+  * `1` - `7`  : Switch instrument (1 Warm Synth, 2 Electric Piano, 3 Clean Guitar,
+                 4 Strings, 5 Bright Synth, 6 Retro Synth, 7 Horns)
   * `[` / `]`  : Change musical key (C through B)
-  * `-` / `+`  : Adjust volume in 5% steps (or press `v` for Hand-Y volume)
-  * `m`        : Toggle 2-Hand Mode vs 1-Hand Mode (Left-hand-only triads)
-  * `?` or `g` : Show / hide the on-screen Visual Gesture Guide
-  * `i`        : Toggle compact FPS / MIDI inspector
+  * `-` / `+`  : Adjust master volume in 5% steps (`v` toggles Hand-Y volume)
+  * `t` / `k`  : Switch `Chords <-> Theremin` / toggle `Scale-Snap <-> Glide`
+  * `s` / `r`  : Open Songbook drawer / Start or stop Chord Recorder
+  * `u`        : Open custom `.sf2` SoundFont hot-swap menu
+  * `o` / `a`  : Cycle external DAW MIDI port / Toggle built-in Synth Audio
+  * `m` / `d`  : Toggle `1-Hand` vs `2-Hand` / Toggle `In-Key` vs `Tilt Maj/Min`
+  * `?` / `i`  : Toggle Visual Gesture Guide / Toggle FPS & MIDI inspector
   * `q` or Esc : Quit cleanly
 
 TROUBLESHOOTING
@@ -175,7 +194,7 @@ TROUBLESHOOTING
 * If the camera cannot open, check Windows Settings > Privacy & Security > Camera
   and ensure desktop apps are allowed to access your camera, and close other apps
   (Zoom/Teams/OBS) that may be holding exclusive access to the webcam.
-* Startup errors are logged to `gesture-synth-error.log` beside `GestureSynth.exe`.
+* Startup errors are logged to `conduct-error.log` beside `Conduct.exe`.
 """
 
 
@@ -204,7 +223,6 @@ def create_zip_atomically(source_dir: Path, zip_dest: Path) -> tuple[int, str]:
     hasher = hashlib.sha256()
     total_bytes = 0
     with zip_dest.open("rb") as f:
-        # Bounded chunk loop (up to 2 GiB @ 256 KiB chunks)
         for _ in range(8192):
             chunk = f.read(256 * 1024)
             if not chunk:
@@ -217,7 +235,7 @@ def create_zip_atomically(source_dir: Path, zip_dest: Path) -> tuple[int, str]:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build portable Windows GestureSynth app folder and .zip archive."
+        description="Build portable Windows Conduct app folder and .zip archive."
     )
     parser.add_argument(
         "--dry-run",
@@ -227,7 +245,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-zip",
         action="store_true",
-        help="Build `dist/GestureSynth/` folder only without compressing the `.zip` archive.",
+        help="Build `dist/Conduct/` folder only without compressing the `.zip` archive.",
     )
     return parser.parse_args(argv)
 
@@ -242,6 +260,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     sf2_src = REPO_ROOT / "assets" / "GeneralUser-GS.sf2"
     task_src = REPO_ROOT / "assets" / "hand_landmarker.task"
+    songs_src = REPO_ROOT / "songs"
+    song_files = sorted(songs_src.glob("*.json")) if songs_src.is_dir() else []
+
     if not sf2_src.is_file() or sf2_src.stat().st_size < MIN_SF2_BYTES:
         print(
             "[build] ERROR: Missing assets/GeneralUser-GS.sf2. Run `python3.11 scripts/fetch_assets.py`.",
@@ -254,6 +275,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+    if len(song_files) < 10:
+        print(
+            f"[build] ERROR: Expected >=10 song JSON files in `songs/`, found {len(song_files)}.",
+            file=sys.stderr,
+        )
+        return 1
 
     app_out_dir = DIST_DIR / APP_NAME
     zip_out_path = DIST_DIR / ZIP_FILENAME
@@ -262,9 +289,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[DRY-RUN] Using venv interpreter : {venv_python}")
         print(f"[DRY-RUN] Verified SoundFont     : {sf2_src} ({sf2_src.stat().st_size / (1024*1024):.1f} MiB)")
         print(f"[DRY-RUN] Verified Hand model    : {task_src} ({task_src.stat().st_size / (1024*1024):.1f} MiB)")
+        print(f"[DRY-RUN] Verified Songbook      : {len(song_files)} songs in {songs_src}")
         print(f"[DRY-RUN] Would build release Rust binary + PyInstaller --onedir --noconsole -> {app_out_dir}")
         print(f"[DRY-RUN] Would create portable archive -> {zip_out_path}")
         return 0
+
+    # Clean up legacy pre-rebrand artifacts if present so `dist/` only holds Conduct
+    for legacy_name in ("GestureSynth", "GestureSynth-Windows-x64.zip"):
+        legacy_path = DIST_DIR / legacy_name
+        if legacy_path.is_dir():
+            shutil.rmtree(legacy_path, ignore_errors=True)
+        elif legacy_path.is_file():
+            legacy_path.unlink(missing_ok=True)
 
     # 1. Build Rust audio-engine in --release mode
     print("[1/5] Building Rust `audio-engine` (--release)...")
@@ -279,12 +315,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("[build] ERROR: Cargo release build failed.", file=sys.stderr)
         return 1
 
-    # 2. Generate custom Gesture Synth .ico
-    print("[2/5] Generating Gesture Synth `.ico` icon...")
-    icon_path = generate_app_icon(BUILD_DIR / "gesture_synth.ico")
+    # 2. Generate custom Conduct .ico
+    print("[2/5] Generating Conduct `.ico` icon...")
+    icon_path = generate_app_icon(BUILD_DIR / "conduct.ico")
 
-    # 3. Package via PyInstaller (--onedir --noconsole)
-    print("[3/5] Running PyInstaller (`--onedir --noconsole --name GestureSynth`)...")
+    # 3. Package via PyInstaller (--onedir --noconsole --name Conduct)
+    print("[3/5] Running PyInstaller (`--onedir --noconsole --name Conduct`)...")
     if app_out_dir.exists():
         shutil.rmtree(app_out_dir)
 
@@ -317,6 +353,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--hidden-import",
         "vision.hud",
         "--hidden-import",
+        "vision.songbook",
+        "--hidden-import",
         "pythonosc.udp_client",
         "--hidden-import",
         "pythonosc.osc_packet",
@@ -328,17 +366,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("[build] ERROR: PyInstaller packaging failed.", file=sys.stderr)
         return 1
 
-    # 4. Copy audio-engine.exe, assets/, and README.txt beside GestureSynth.exe
-    print("[4/5] Staging `audio-engine.exe`, `assets/`, and `README.txt`...")
+    # 4. Copy audio-engine.exe, assets/, songs/, and README.txt beside Conduct.exe
+    print("[4/5] Staging `audio-engine.exe`, `assets/`, `songs/`, and `README.txt`...")
     shutil.copy2(audio_exe_src, app_out_dir / "audio-engine.exe")
     staged_assets = app_out_dir / "assets"
-    staged_assets.mkdir(parents=True, exist_ok=True)
+    (staged_assets / "soundfonts").mkdir(parents=True, exist_ok=True)
     shutil.copy2(sf2_src, staged_assets / sf2_src.name)
     shutil.copy2(task_src, staged_assets / task_src.name)
+
+    staged_songs = app_out_dir / "songs"
+    staged_songs.mkdir(parents=True, exist_ok=True)
+    for s_file in song_files:
+        shutil.copy2(s_file, staged_songs / s_file.name)
+
     (app_out_dir / "README.txt").write_text(build_readme_text(), encoding="utf-8")
 
-    # Smoke-test the frozen GestureSynth.exe headlessly (--check) before zipping!
-    print("      Running headless post-build smoke check (`GestureSynth.exe --check`)...")
+    # Smoke-test the frozen Conduct.exe headlessly (--check) before zipping!
+    print("      Running headless post-build smoke check (`Conduct.exe --check`)...")
     smoke = subprocess.run(
         [
             str(built_exe),
@@ -353,10 +397,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         timeout=30.0,
     )
     if smoke.returncode != 0:
-        err_log = app_out_dir / "gesture-synth-error.log"
+        err_log = app_out_dir / "conduct-error.log"
         detail = err_log.read_text(encoding="utf-8") if err_log.is_file() else "(no log)"
         print(
-            f"[build] ERROR: Frozen GestureSynth.exe failed post-build check (exit {smoke.returncode}):\n{detail}",
+            f"[build] ERROR: Frozen Conduct.exe failed post-build check (exit {smoke.returncode}):\n{detail}",
             file=sys.stderr,
         )
         return 1

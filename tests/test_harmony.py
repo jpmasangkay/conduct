@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -19,10 +20,18 @@ from vision.gestures import (  # noqa: E402
 from vision.harmony import (  # noqa: E402
     DEGREE_SEMITONES,
     MUSICAL_KEYS,
+    MidiPortEntry,
     SynthOscBridge,
+    build_theremin_scale_rail,
     build_voiced_chord,
+    compute_theremin_state,
+    discover_soundfont_files,
+    format_soundfont_hud_label,
     parse_key_index,
+    parse_midi_port_lines,
     step_key_index,
+    usable_daw_midi_ports,
+    verify_soundfont_header,
 )
 from tests.test_gestures import ASPECT, build_synthetic_hand  # noqa: E402
 
@@ -184,6 +193,132 @@ class HarmonyAndOscTests(unittest.TestCase):
         bridge.panic_and_close()
         self.assertEqual(fake.messages[-2], ("/synth/chord", []))
         self.assertEqual(fake.messages[-1], ("/synth/panic", []))
+
+    def test_midi_port_parsing_daw_filtering_and_osc_routing(self) -> None:
+        raw_lines = (
+            "MIDI_PORT|0|loopback|loopMIDI Port",
+            "MIDI_PORT|1|hardware|Focusrite USB MIDI",
+            "MIDI_PORT|2|wavetable|Microsoft GS Wavetable Synth",
+            "unrelated log line",
+        )
+        parsed = parse_midi_port_lines(raw_lines)
+        self.assertEqual(
+            parsed,
+            (
+                MidiPortEntry(index=0, kind="loopback", name="loopMIDI Port"),
+                MidiPortEntry(index=1, kind="hardware", name="Focusrite USB MIDI"),
+                MidiPortEntry(
+                    index=2, kind="wavetable", name="Microsoft GS Wavetable Synth"
+                ),
+            ),
+        )
+        usable = usable_daw_midi_ports(parsed)
+        self.assertEqual(len(usable), 2)
+        self.assertEqual(usable[0].name, "loopMIDI Port")
+
+        fake = FakeOscSender()
+        bridge = SynthOscBridge(sender=fake)
+        self.assertTrue(bridge.send_midi_port(0))
+        self.assertFalse(bridge.send_midi_port(0))
+        self.assertTrue(bridge.send_local_audio(False))
+        self.assertFalse(bridge.send_local_audio(False))
+        self.assertTrue(bridge.send_local_audio(True))
+        self.assertIn(("/synth/midi_port", 0), fake.messages)
+        self.assertIn(("/synth/local_audio", 0), fake.messages)
+        self.assertIn(("/synth/local_audio", 1), fake.messages)
+
+    def test_theremin_scale_snap_glide_and_mode_switch_silence(self) -> None:
+        c_idx = parse_key_index("C")
+        rail = build_theremin_scale_rail(c_idx)
+        self.assertEqual(len(rail), 15)
+        self.assertEqual(rail[0][:2], (60, "C4"))
+        self.assertEqual(rail[7][:2], (72, "C5"))
+        self.assertEqual(rail[14][:2], (84, "C6"))
+
+        # Scale-Snap mode: snaps cleanly to Major scale notes with 0.0 pitch bend
+        snap_mid = compute_theremin_state(
+            key_index=c_idx,
+            pitch_norm=0.50,
+            expression=0.85,
+            vibrato=0.20,
+            active=True,
+            scale_snap=True,
+        )
+        self.assertTrue(snap_mid.active)
+        self.assertEqual(snap_mid.midi_note, 72)
+        self.assertEqual(snap_mid.display_note, "C5")
+        self.assertAlmostEqual(snap_mid.pitch_bend, 0.0)
+
+        # Glide mode: holds center anchor (72 = C5) and sweeps ±12st across -1.0..+1.0
+        glide_low = compute_theremin_state(
+            key_index=c_idx,
+            pitch_norm=0.0,
+            expression=0.90,
+            vibrato=0.0,
+            active=True,
+            scale_snap=False,
+        )
+        glide_high = compute_theremin_state(
+            key_index=c_idx,
+            pitch_norm=1.0,
+            expression=0.90,
+            vibrato=0.0,
+            active=True,
+            scale_snap=False,
+        )
+        self.assertEqual(glide_low.midi_note, 72)
+        self.assertAlmostEqual(glide_low.pitch_bend, -1.0)
+        self.assertEqual(glide_high.midi_note, 72)
+        self.assertAlmostEqual(glide_high.pitch_bend, 1.0)
+
+        # Closed fist / inactive left hand silences lead cleanly
+        muted = compute_theremin_state(
+            key_index=c_idx,
+            pitch_norm=0.5,
+            expression=0.8,
+            vibrato=0.2,
+            active=False,
+            scale_snap=True,
+        )
+        self.assertFalse(muted.active)
+        self.assertEqual(muted.midi_note, -1)
+
+        # Mode switch silence sends /synth/chord [] and /synth/lead_note -1
+        fake = FakeOscSender()
+        bridge = SynthOscBridge(sender=fake)
+        bridge.send_chord((48, 60, 64, 67))
+        bridge.send_lead_note(72)
+        bridge.update_lead_controls(
+            pitch_bend=0.5, expression=0.8, vibrato=0.4, now_s=1.0
+        )
+        bridge.silence_all_notes()
+        self.assertIn(("/synth/chord", []), fake.messages)
+        self.assertIn(("/synth/lead_note", -1), fake.messages)
+        self.assertIn(("/synth/lead_pitch", 0.0), fake.messages)
+
+    def test_soundfont_discovery_header_validation_and_osc_swap(self) -> None:
+        sf_list = discover_soundfont_files()
+        self.assertGreaterEqual(len(sf_list), 1)
+        self.assertEqual(sf_list[0].name, "GeneralUser-GS.sf2")
+        self.assertEqual(format_soundfont_hud_label(sf_list[0]), "SF2: GeneralUser")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_sf2 = Path(tmp) / "fake.sf2"
+            bad_sf2.write_bytes(b"NOT_A_SOUNDFONT" * 1024)
+            self.assertFalse(verify_soundfont_header(bad_sf2))
+
+            good_hdr_sf2 = Path(tmp) / "custom_synth.sf2"
+            good_hdr_sf2.write_bytes(b"RIFF\x00\x20\x00\x00sfbk" + b"\x00" * 9000)
+            self.assertTrue(verify_soundfont_header(good_hdr_sf2))
+
+            fake = FakeOscSender()
+            bridge = SynthOscBridge(sender=fake)
+            self.assertTrue(bridge.send_soundfont(good_hdr_sf2))
+            self.assertFalse(bridge.send_soundfont(good_hdr_sf2))
+            self.assertEqual(
+                fake.messages[-1],
+                ("/synth/soundfont", str(good_hdr_sf2.resolve())),
+            )
 
     def test_one_hand_mode_and_missing_right_hand_volume_recovery(self) -> None:
         stab = GestureStabilizer(debounce_frames=3, grace_period_ms=120.0, ema_alpha=0.5)

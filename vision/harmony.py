@@ -261,7 +261,253 @@ def build_voiced_chord(
     )
 
 
-OscArgPayload = int | float | list[int]
+@dataclass(frozen=True)
+class MidiPortEntry:
+    index: int
+    kind: str  # 'loopback' | 'hardware' | 'wavetable'
+    name: str
+
+
+def parse_midi_port_lines(lines: Sequence[str]) -> tuple[MidiPortEntry, ...]:
+    """Parse `MIDI_PORT|<index>|<kind>|<name>` lines emitted by `audio-engine`."""
+    entries: list[MidiPortEntry] = []
+    for raw in lines:
+        line = raw.strip()
+        if not line.startswith("MIDI_PORT|"):
+            continue
+        parts = line.split("|", 3)
+        if len(parts) != 4:
+            continue
+        try:
+            idx = int(parts[1])
+        except ValueError:
+            continue
+        entries.append(MidiPortEntry(index=idx, kind=parts[2].strip(), name=parts[3].strip()))
+    return tuple(entries)
+
+
+def usable_daw_midi_ports(ports: Sequence[MidiPortEntry]) -> tuple[MidiPortEntry, ...]:
+    """Return virtual loopback and external hardware MIDI ports (excluding built-in GS Wavetable)."""
+    return tuple(p for p in ports if p.kind in ("loopback", "hardware"))
+
+
+# 2-octave Major scale semitone offsets (15 notes: I..I'+I'') for Phase 7 Theremin mode
+MAJOR_SCALE_SEMITONES_2OCT: tuple[int, ...] = (
+    0,
+    2,
+    4,
+    5,
+    7,
+    9,
+    11,
+    12,
+    14,
+    16,
+    17,
+    19,
+    21,
+    23,
+    24,
+)
+THEREMIN_SPAN_SEMITONES: int = 24
+THEREMIN_SNAP_HYSTERESIS_ST: float = 0.22
+
+
+@dataclass(frozen=True)
+class ThereminState:
+    active: bool
+    midi_note: int  # -1 when silent; snapped MIDI note or Glide center anchor
+    pitch_bend: float  # -1.0..=1.0 (±12 semitones)
+    expression: float  # 0.0..=1.0
+    vibrato: float  # 0.0..=1.0
+    pitch_norm: float  # 0.0..=1.0 position on 2-octave pitch rail
+    snapped_midi: int  # Nearest scale note (highlighted on pitch rail)
+    display_note: str  # e.g. 'A4' or 'Mute'
+    scale_snap: bool
+
+
+def theremin_base_midi(key_index: int) -> int:
+    """Return lower tonic MIDI note for the 2-octave Theremin rail (`55..66`, keeping high note <= `90`)."""
+    assert 0 <= key_index < 12
+    return (60 + key_index) if key_index <= 6 else (48 + key_index)
+
+
+def midi_note_label(midi_note: int, *, prefer_flats: bool = False) -> str:
+    """Format a MIDI note `0..=127` as scientific pitch (e.g., `60 -> 'C4'`, `70 -> 'Bb4'`)."""
+    clamped = max(0, min(127, midi_note))
+    pc = clamped % 12
+    octave = (clamped // 12) - 1
+    table = MUSICAL_KEYS if prefer_flats else _SHARP_PC_NAMES
+    return f"{table[pc]}{octave}"
+
+
+def build_theremin_scale_rail(
+    key_index: int,
+) -> tuple[tuple[int, str, float], ...]:
+    """Return `(midi_note, note_label, norm_pos_0_to_1)` for all 15 Major scale notes across 2 octaves."""
+    base = theremin_base_midi(key_index)
+    use_flats = key_index in _FLAT_MAJOR_ROOTS
+    out: list[tuple[int, str, float]] = []
+    for st in MAJOR_SCALE_SEMITONES_2OCT:
+        m = base + st
+        out.append((m, midi_note_label(m, prefer_flats=use_flats), st / 24.0))
+    return tuple(out)
+
+
+def compute_theremin_state(
+    *,
+    key_index: int,
+    pitch_norm: float,
+    expression: float,
+    vibrato: float,
+    active: bool,
+    scale_snap: bool = True,
+    prev_snapped_midi: int = -1,
+) -> ThereminState:
+    """Map normalized Theremin hand coordinates into deterministic lead MIDI + pitch-bend parameters."""
+    if not (0 <= key_index < 12):
+        raise ValueError(f"key_index {key_index} out of bounds 0..11")
+
+    p_norm = clamp_unit(pitch_norm)
+    expr = clamp_unit(expression) if active else 0.0
+    vib = clamp_unit(vibrato) if active else 0.0
+    is_sounding = active and expr >= 0.02
+
+    base = theremin_base_midi(key_index)
+    use_flats = key_index in _FLAT_MAJOR_ROOTS
+    semitone_pos = p_norm * float(THEREMIN_SPAN_SEMITONES)
+
+    # Nearest Major-scale step (with hysteresis against boundary chatter)
+    nearest_st = min(
+        MAJOR_SCALE_SEMITONES_2OCT, key=lambda s: abs(s - semitone_pos)
+    )
+    prev_st = prev_snapped_midi - base
+    if (
+        prev_st in MAJOR_SCALE_SEMITONES_2OCT
+        and prev_st != nearest_st
+        and abs(semitone_pos - prev_st)
+        <= (abs(semitone_pos - nearest_st) + THEREMIN_SNAP_HYSTERESIS_ST)
+    ):
+        snapped_st = prev_st
+    else:
+        snapped_st = nearest_st
+
+    snapped_midi = base + snapped_st
+
+    if scale_snap:
+        out_note = snapped_midi if is_sounding else -1
+        out_bend = 0.0
+        label = (
+            midi_note_label(snapped_midi, prefer_flats=use_flats)
+            if is_sounding
+            else "Mute"
+        )
+    else:
+        # Continuous 2-octave Theremin glide anchored at midpoint (`base + 12`) with ±12st RPN bend!
+        anchor_midi = base + 12
+        out_note = anchor_midi if is_sounding else -1
+        out_bend = max(-1.0, min(1.0, (semitone_pos - 12.0) / 12.0))
+        chromatic_nearest = base + round(semitone_pos)
+        label = (
+            midi_note_label(chromatic_nearest, prefer_flats=use_flats)
+            if is_sounding
+            else "Mute"
+        )
+
+    return ThereminState(
+        active=is_sounding,
+        midi_note=out_note,
+        pitch_bend=out_bend,
+        expression=expr,
+        vibrato=vib,
+        pitch_norm=p_norm,
+        snapped_midi=snapped_midi,
+        display_note=label,
+        scale_snap=scale_snap,
+    )
+
+
+MIN_CUSTOM_SF2_BYTES: int = 8 * 1024
+MAX_CUSTOM_SF2_BYTES: int = 512 * 1024 * 1024
+MAX_DISCOVERED_SF2: int = 64
+
+
+def verify_soundfont_header(path: Path) -> bool:
+    """Verify `.sf2` file bounds (`8 KiB ..= 512 MiB`) and exact `RIFF....sfbk` magic header."""
+    try:
+        if not path.is_file():
+            return False
+        size = path.stat().st_size
+        if not (MIN_CUSTOM_SF2_BYTES <= size <= MAX_CUSTOM_SF2_BYTES):
+            return False
+        with path.open("rb") as f:
+            hdr = f.read(12)
+        return len(hdr) == 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"sfbk"
+    except OSError:
+        return False
+
+
+def discover_soundfont_files(
+    extra_paths: Sequence[Path] = (),
+) -> tuple[Path, ...]:
+    """Scan `assets/` and `assets/soundfonts/` (dev + frozen) for verified `.sf2` SoundFonts."""
+    roots: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        meipass = Path(getattr(sys, "_MEIPASS", exe_dir)).resolve()
+        roots.extend(
+            (
+                exe_dir / "assets",
+                exe_dir / "assets" / "soundfonts",
+                meipass / "assets",
+                meipass / "assets" / "soundfonts",
+            )
+        )
+    roots.extend(
+        (
+            _REPO_ROOT / "assets",
+            _REPO_ROOT / "assets" / "soundfonts",
+        )
+    )
+
+    found: list[Path] = []
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+    for folder in roots:
+        if folder.is_dir():
+            candidates.extend(sorted(folder.glob("*.sf2"))[:MAX_DISCOVERED_SF2])
+            candidates.extend(sorted(folder.glob("*.SF2"))[:MAX_DISCOVERED_SF2])
+    candidates.extend(extra_paths)
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        if verify_soundfont_header(resolved):
+            seen.add(resolved)
+            found.append(resolved)
+            if len(found) >= MAX_DISCOVERED_SF2:
+                break
+
+    found.sort(key=lambda p: (0 if p.name.lower().startswith("generaluser") else 1, p.name.lower()))
+    return tuple(found)
+
+
+def format_soundfont_hud_label(path: Path | None) -> str:
+    if path is None:
+        return "SF2: Built-In"
+    stem = path.stem
+    if stem.lower() == "generaluser-gs":
+        stem = "GeneralUser"
+    if len(stem) > 16:
+        stem = stem[:15].rstrip() + "\u2026"
+    return f"SF2: {stem}"
+
+
+OscArgPayload = int | float | str | list[int]
 
 
 class OscSenderProtocol(Protocol):
@@ -301,7 +547,17 @@ class SynthOscBridge:
         self._expr_min_interval_s = max(0.0, expr_min_interval_s)
 
         self._last_notes: tuple[int, ...] | None = None
+        self._last_lead_note: int = -1
+        self._last_lead_pitch: float | None = None
+        self._last_lead_pitch_t: float = -1e9
+        self._last_lead_expr: float | None = None
+        self._last_lead_expr_t: float = -1e9
+        self._last_lead_vib: float | None = None
+        self._last_lead_vib_t: float = -1e9
         self._last_preset: int | None = None
+        self._last_soundfont: str | None = None
+        self._last_midi_port: int = -1
+        self._last_local_audio: bool = True
         self._last_volume: float | None = None
         self._last_volume_t: float = -1e9
         self._last_filter: float | None = None
@@ -324,6 +580,33 @@ class SynthOscBridge:
         self._last_preset = preset_index
         return True
 
+    def send_midi_port(self, port_index: int) -> bool:
+        """Select external MIDI output port (`-1` = Off, `0..N` = sorted port index)."""
+        if port_index < -1 or port_index > 64:
+            raise ValueError(f"port_index {port_index} out of bounds -1..64")
+        if self._closed or port_index == self._last_midi_port:
+            return False
+        self._sender.send_message("/synth/midi_port", port_index)
+        self._last_midi_port = port_index
+        return True
+
+    def send_local_audio(self, enabled: bool) -> bool:
+        """Enable (`1`) or mute (`0`) built-in SoundFont audio."""
+        if self._closed or enabled == self._last_local_audio:
+            return False
+        self._sender.send_message("/synth/local_audio", 1 if enabled else 0)
+        self._last_local_audio = enabled
+        return True
+
+    def send_soundfont(self, sf2_path: Path | str) -> bool:
+        """Request background `.sf2` SoundFont hot-swap (`/synth/soundfont <path>`)."""
+        resolved_str = str(Path(sf2_path).resolve())
+        if self._closed or resolved_str == self._last_soundfont:
+            return False
+        self._sender.send_message("/synth/soundfont", resolved_str)
+        self._last_soundfont = resolved_str
+        return True
+
     def send_chord(self, midi_notes: Sequence[int]) -> bool:
         """Send `/synth/chord` only when the active MIDI note tuple actually changes."""
         clean_tuple = tuple(n for n in midi_notes if 0 <= n <= 127)
@@ -332,6 +615,85 @@ class SynthOscBridge:
         self._sender.send_message("/synth/chord", list(clean_tuple))
         self._last_notes = clean_tuple
         return True
+
+    def send_lead_note(self, midi_note: int) -> bool:
+        """Send `/synth/lead_note` (`0..=127` or `-1` for note off) only when changed."""
+        clean_note = midi_note if 0 <= midi_note <= 127 else -1
+        if self._closed or clean_note == self._last_lead_note:
+            return False
+        self._sender.send_message("/synth/lead_note", clean_note)
+        self._last_lead_note = clean_note
+        return True
+
+    def update_lead_controls(
+        self,
+        *,
+        pitch_bend: float,
+        expression: float,
+        vibrato: float,
+        now_s: float,
+    ) -> None:
+        """Delta/rate-limit `/synth/lead_pitch`, `/synth/lead_expr`, and `/synth/lead_vibrato`."""
+        if self._closed:
+            return
+        assert math.isfinite(now_s)
+
+        bend = max(-1.0, min(1.0, float(pitch_bend))) if math.isfinite(pitch_bend) else 0.0
+        expr = clamp_unit(expression)
+        vib = clamp_unit(vibrato)
+
+        if (
+            self._last_lead_pitch is None
+            or (bend == 0.0 and self._last_lead_pitch != 0.0)
+            or (
+                abs(bend - self._last_lead_pitch) >= 0.0025
+                and (now_s - self._last_lead_pitch_t) >= self._expr_min_interval_s
+            )
+        ):
+            self._sender.send_message("/synth/lead_pitch", float(bend))
+            self._last_lead_pitch = bend
+            self._last_lead_pitch_t = now_s
+
+        if (
+            self._last_lead_expr is None
+            or (expr == 0.0 and self._last_lead_expr != 0.0)
+            or (
+                abs(expr - self._last_lead_expr) >= self._expr_min_delta
+                and (now_s - self._last_lead_expr_t) >= self._expr_min_interval_s
+            )
+        ):
+            self._sender.send_message("/synth/lead_expr", float(expr))
+            self._last_lead_expr = expr
+            self._last_lead_expr_t = now_s
+
+        if (
+            self._last_lead_vib is None
+            or (vib == 0.0 and self._last_lead_vib != 0.0)
+            or (
+                abs(vib - self._last_lead_vib) >= self._expr_min_delta
+                and (now_s - self._last_lead_vib_t) >= self._expr_min_interval_s
+            )
+        ):
+            self._sender.send_message("/synth/lead_vibrato", float(vib))
+            self._last_lead_vib = vib
+            self._last_lead_vib_t = now_s
+
+    def silence_all_notes(self) -> None:
+        """Cleanly silence both chord and Theremin lead voices when switching modes."""
+        if self._closed:
+            return
+        if self._last_notes != ():
+            self._sender.send_message("/synth/chord", [])
+            self._last_notes = ()
+        if self._last_lead_note != -1:
+            self._sender.send_message("/synth/lead_note", -1)
+            self._last_lead_note = -1
+        if self._last_lead_pitch not in (None, 0.0):
+            self._sender.send_message("/synth/lead_pitch", 0.0)
+            self._last_lead_pitch = 0.0
+        if self._last_lead_vib not in (None, 0.0):
+            self._sender.send_message("/synth/lead_vibrato", 0.0)
+            self._last_lead_vib = 0.0
 
     def update_expression(
         self,
@@ -375,6 +737,9 @@ class SynthOscBridge:
         if self._closed:
             return
         try:
+            if self._last_lead_note != -1:
+                self._sender.send_message("/synth/lead_note", -1)
+                self._last_lead_note = -1
             self._sender.send_message("/synth/chord", [])
             self._sender.send_message("/synth/panic", [])
             self._last_notes = ()

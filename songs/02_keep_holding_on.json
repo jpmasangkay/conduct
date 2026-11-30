@@ -1,0 +1,31 @@
+{
+  "id": "02_keep_holding_on",
+  "title": "Keep Holding On",
+  "artist": "Avril Lavigne",
+  "difficulty": "Easy",
+  "recommended_preset": "Electric Piano",
+  "key": "G",
+  "bpm": 80,
+  "beats_per_bar": 4,
+  "steps": [
+    { "section": "Verse", "symbol": "G", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "D", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "Em", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Verse", "symbol": "C", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Pre-Chorus", "symbol": "Em", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Pre-Chorus", "symbol": "C", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Pre-Chorus", "symbol": "Em", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Pre-Chorus", "symbol": "C", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 2 },
+    { "section": "Pre-Chorus", "symbol": "D", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 2 },
+    { "section": "Chorus", "symbol": "G", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "D", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "Em", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "Am", "degree": 2, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "C", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "Am", "degree": 2, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "Em", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "C", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Bridge", "symbol": "D", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 }
+  ]
+}

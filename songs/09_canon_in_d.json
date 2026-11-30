@@ -1,0 +1,20 @@
+{
+  "id": "09_canon_in_d",
+  "title": "Canon in D (Warm-Up)",
+  "artist": "Johann Pachelbel",
+  "difficulty": "Easy",
+  "recommended_preset": "Strings",
+  "key": "D",
+  "bpm": 72,
+  "beats_per_bar": 4,
+  "steps": [
+    { "section": "Theme", "symbol": "D", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Theme", "symbol": "A", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Theme", "symbol": "Bm", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Theme", "symbol": "F#m", "degree": 3, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Theme", "symbol": "G", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Theme", "symbol": "D", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Theme", "symbol": "G", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Theme", "symbol": "A", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 }
+  ]
+}

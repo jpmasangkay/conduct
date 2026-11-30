@@ -1,0 +1,26 @@
+{
+  "id": "10_hallelujah_c",
+  "title": "Hallelujah Progression (Warm-Up)",
+  "artist": "Classic 6/8 Warm-Up",
+  "difficulty": "Easy",
+  "recommended_preset": "Electric Piano",
+  "key": "C",
+  "bpm": 68,
+  "beats_per_bar": 6,
+  "steps": [
+    { "section": "Verse", "symbol": "C", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Verse", "symbol": "Am", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Verse", "symbol": "C", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Verse", "symbol": "Am", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Verse", "symbol": "F", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Verse", "symbol": "G", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Verse", "symbol": "C", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Verse", "symbol": "G", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Refrain", "symbol": "F", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Refrain", "symbol": "Am", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Refrain", "symbol": "F", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 },
+    { "section": "Refrain", "symbol": "C", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 3 },
+    { "section": "Refrain", "symbol": "G", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 3 },
+    { "section": "Refrain", "symbol": "C", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 6 }
+  ]
+}

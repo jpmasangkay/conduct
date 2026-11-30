@@ -1,0 +1,24 @@
+{
+  "id": "08_sk8er_boi",
+  "title": "Sk8er Boi",
+  "artist": "Avril Lavigne",
+  "difficulty": "Medium",
+  "recommended_preset": "Bright Synth",
+  "key": "F",
+  "bpm": 148,
+  "beats_per_bar": 4,
+  "steps": [
+    { "section": "Chorus", "symbol": "F", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "Bb", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "F", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "Bb", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Chorus", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Post-Chorus", "symbol": "Dm", "degree": 6, "quality": "minor", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Post-Chorus", "symbol": "Bb", "degree": 4, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Post-Chorus", "symbol": "F", "degree": 1, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 },
+    { "section": "Post-Chorus", "symbol": "C", "degree": 5, "quality": "major", "voicing": "root", "octave": 0, "beats": 4 }
+  ]
+}

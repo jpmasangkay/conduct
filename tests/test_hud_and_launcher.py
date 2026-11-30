@@ -17,12 +17,17 @@ sys.path.insert(0, str(REPO_ROOT))
 import run as launcher  # noqa: E402
 from tests.test_gestures import build_synthetic_hand  # noqa: E402
 from vision.gestures import StabilizedGestureState  # noqa: E402
-from vision.harmony import build_voiced_chord, parse_key_index  # noqa: E402
+from vision.harmony import (  # noqa: E402
+    build_voiced_chord,
+    compute_theremin_state,
+    parse_key_index,
+)
 from vision.hud import (  # noqa: E402
     GestureSynthHud,
     HudUiState,
     decode_vis_wave_datagram,
 )
+from vision.songbook import PracticeSession, discover_songs  # noqa: E402
 
 
 class HudAndLauncherTests(unittest.TestCase):
@@ -92,13 +97,20 @@ class HudAndLauncherTests(unittest.TestCase):
         for expected_id in (
             "key_prev",
             "key_next",
+            "toggle_play_mode",
             "toggle_mode",
             "toggle_diatonic",
             "vol_down",
             "toggle_vol",
             "vol_up",
             "toggle_flt",
+            "toggle_songs",
+            "toggle_rec",
+            "toggle_sf2_menu",
+            "cycle_midi",
+            "toggle_local_audio",
             "toggle_guide",
+            "start_tutorial",
             "dismiss_guide",
             "preset_0",
             "preset_1",
@@ -106,6 +118,62 @@ class HudAndLauncherTests(unittest.TestCase):
             "preset_6",
         ):
             self.assertIn(expected_id, action_ids)
+
+        # Verify Theremin mode HUD renders right-edge pitch rail + toggle_theremin_snap pill cleanly
+        t_state = compute_theremin_state(
+            key_index=parse_key_index("F"),
+            pitch_norm=0.58,
+            expression=0.82,
+            vibrato=0.15,
+            active=True,
+            scale_snap=True,
+        )
+        t_canvas = np.full((720, 1280, 3), 32, dtype=np.uint8)
+        t_hitboxes = hud.render_frame(
+            t_canvas,
+            hand_landmarks_by_side={"Left": left_lms, "Right": right_lms},
+            state=state,
+            voiced=voiced,
+            wave_samples=wave,
+            preset_index=0,
+            play_mode="Theremin",
+            theremin_state=t_state,
+            ui=HudUiState(show_guide=False),
+            now_s=2.0,
+        )
+        self.assertIn("toggle_theremin_snap", {hb.action_id for hb in t_hitboxes})
+
+        # Verify Practice Strip + Songbook Drawer render cleanly
+        songs = discover_songs()
+        prac = PracticeSession(songs[0], now_s=1.0).update(state, now_s=1.1)
+        p_canvas = np.full((720, 1280, 3), 32, dtype=np.uint8)
+        p_hbs = hud.render_frame(
+            p_canvas,
+            hand_landmarks_by_side={},
+            state=state,
+            voiced=voiced,
+            wave_samples=wave,
+            preset_index=2,
+            practice=prac,
+            songs=songs,
+            ui=HudUiState(show_guide=False, show_songbook=False),
+            now_s=2.5,
+        )
+        self.assertIn("toggle_practice_mode", {hb.action_id for hb in p_hbs})
+        d_hbs = hud.render_frame(
+            p_canvas,
+            hand_landmarks_by_side={},
+            state=state,
+            voiced=voiced,
+            wave_samples=wave,
+            preset_index=2,
+            practice=prac,
+            songs=songs,
+            ui=HudUiState(show_guide=False, show_songbook=True),
+            now_s=2.6,
+        )
+        self.assertIn("select_song_0", {hb.action_id for hb in d_hbs})
+        self.assertIn("import_chordpro", {hb.action_id for hb in d_hbs})
 
         # Measure steady-state cached render time (guide closed, active chord + wave + 42 dots)
         ui.show_guide = False
@@ -145,6 +213,62 @@ class HudAndLauncherTests(unittest.TestCase):
 
         rc = launcher.main(["--dry-run"])
         self.assertEqual(rc, 0)
+
+    def test_conduct_icon_readme_and_sf2_drawer(self) -> None:
+        import tempfile
+        from scripts.build_windows import (
+            APP_NAME,
+            ZIP_FILENAME,
+            build_readme_text,
+            generate_app_icon,
+        )
+
+        self.assertEqual(APP_NAME, "Conduct")
+        self.assertEqual(ZIP_FILENAME, "Conduct-Windows-x64.zip")
+        readme = build_readme_text()
+        self.assertIn("Conduct.exe", readme)
+        self.assertIn("Complicated", readme)
+        self.assertIn("conduct-error.log", readme)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ico = generate_app_icon(Path(tmp) / "conduct.ico")
+            self.assertTrue(ico.is_file())
+            self.assertGreater(ico.stat().st_size, 1024)
+
+        hud = GestureSynthHud(width=1280, height=720)
+        voiced = build_voiced_chord(
+            key_index=parse_key_index("F"),
+            degree="VI",
+            quality="Minor",
+            voicing="Root",
+        )
+        state = StabilizedGestureState(
+            degree="VI",
+            quality="Minor",
+            voicing="Root",
+            octave_shift=0,
+            volume=0.75,
+            filter_cutoff=0.68,
+            left_present=True,
+            right_present=False,
+            in_grace_period=False,
+        )
+        canvas = np.full((720, 1280, 3), 32, dtype=np.uint8)
+        sf_hbs = hud.render_frame(
+            canvas,
+            hand_landmarks_by_side={},
+            state=state,
+            voiced=voiced,
+            wave_samples=np.zeros(128, dtype=np.float32),
+            preset_index=2,
+            soundfonts=[REPO_ROOT / "assets" / "GeneralUser-GS.sf2"],
+            active_sf2_path=REPO_ROOT / "assets" / "GeneralUser-GS.sf2",
+            ui=HudUiState(show_guide=False, show_sf2_menu=True),
+            now_s=1.0,
+        )
+        sf_ids = {hb.action_id for hb in sf_hbs}
+        self.assertIn("browse_sf2", sf_ids)
+        self.assertIn("select_sf2_0", sf_ids)
 
 
 if __name__ == "__main__":
