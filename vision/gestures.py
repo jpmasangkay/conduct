@@ -50,20 +50,27 @@ if str(_REPO_ROOT) not in sys.path:
 NUM_HAND_LANDMARKS: int = 21
 MAX_DETECTED_HANDS: int = 2
 FINGERTIP_INDICES: tuple[int, ...] = (4, 8, 12, 16, 20)
-FINGER_MOTION_THRESHOLD: float = 1.25  # Palm-scales/sec settle gate
-FINGER_JITTER_DEADZONE: float = 0.042  # Palm-scales (~2px noise immunity)
-FINGER_SPEED_TAU_S: float = 0.011  # Continuous-time EMA tau for crisp settle detection
-MAX_MOTION_HOLD_MS: float = 280.0  # Safety cap so tremor never blocks a real chord
-CHORD_TO_CHORD_DWELL_MS: float = 140.0
+FINGER_MOTION_THRESHOLD: float = 0.55  # Palm-scales/sec settle gate across all 5 fingers
+FINGER_JITTER_DEADZONE: float = 0.012  # Palm-scales (~1px noise immunity, passes slow curls)
+FINGER_SPEED_TAU_S: float = 0.008  # Crisp EMA decay (zero hangover once fingers stop)
+MAX_TRACKED_FINGER_SPEED: float = 3.2  # Cap per-frame impulse so fast snaps settle immediately
+MAX_MOTION_HOLD_MS: float = 320.0  # Tremor safety cap on steady valid shapes
+CHORD_TO_CHORD_DWELL_MS: float = 145.0
 MUTE_TO_CHORD_DWELL_MS: float = 95.0
-CHORD_TO_MUTE_DWELL_MS: float = 110.0
+CHORD_TO_MUTE_DWELL_MS: float = 115.0
 RIGHT_VOICING_DWELL_MS: float = 125.0
+TWO_HAND_COALESCE_MS: float = 45.0
 DEFAULT_GRACE_PERIOD_MS: float = 120.0  # Within 80..150 ms specification
 EMA_SMOOTH_ALPHA: float = 0.22
 DEFAULT_FIXED_VOLUME: float = 0.75
 VOLUME_STEP: float = 0.05
-DEFAULT_DYNAMIC_VOLUME_FLOOR: float = 0.35
-DEFAULT_FIXED_FILTER: float = 0.68
+DEFAULT_DYNAMIC_VOLUME_FLOOR: float = 0.08  # Expressive Hand-Y volume swell range (0.08..1.00)
+DYNAMIC_VOLUME_GAMMA: float = 1.45  # Smooth perceptual swell curve
+DEFAULT_FIXED_FILTER: float = 0.50  # Neutral analog filter midpoint (1200 Hz, Q=0.85)
+ACCIDENTAL_SHARP_ENTER_Y: float = 0.28
+ACCIDENTAL_SHARP_EXIT_Y: float = 0.34
+ACCIDENTAL_FLAT_ENTER_Y: float = 0.72
+ACCIDENTAL_FLAT_EXIT_Y: float = 0.66
 CONSOLE_HEARTBEAT_S: float = 0.40
 MAX_CLI_CAMERA_INDEX: int = 16
 DEFAULT_INFER_WIDTH: int = 384
@@ -71,6 +78,7 @@ DEFAULT_TARGET_FPS: int = 30
 TARGET_UI_FPS: float = 60.0
 
 ScaleDegree = Literal["I", "II", "III", "IV", "V", "VI", "VII"]
+LeftShape = ScaleDegree | Literal["MUTE", "TRANSITION"]
 ChordQuality = Literal["Major", "Minor"]
 VoicingKind = Literal["Root", "1st Inv", "7th", "Dom7/Dim7"]
 HandSide = Literal["Left", "Right"]
@@ -184,11 +192,13 @@ class FingerFlags:
 
 @dataclass(frozen=True)
 class LeftHandReading:
-    degree: ScaleDegree | None  # None => Fist / Mute
+    degree: ScaleDegree | None  # None => Fist/Mute OR non-canonical TRANSITION
     quality: ChordQuality
     tilt_deg: float
     fingers: FingerFlags
     landmarks: tuple[Point2D, ...]
+    is_transition: bool = False
+    palm_y: float = 0.50
 
 
 @dataclass(frozen=True)
@@ -201,6 +211,7 @@ class RightHandReading:
     palm_y: float
     fingers: FingerFlags
     landmarks: tuple[Point2D, ...]
+    is_transition: bool = False
 
 
 @dataclass(frozen=True)
@@ -214,6 +225,7 @@ class StabilizedGestureState:
     left_present: bool
     right_present: bool
     in_grace_period: bool
+    accidental_shift: int = 0  # -1 (flat), 0 (natural), +1 (sharp)
 
     def format_voicing_label(self) -> str:
         if self.voicing == "Root":
@@ -234,7 +246,8 @@ class StabilizedGestureState:
     def summary_text(self) -> str:
         if self.degree is None:
             return "MUTED"
-        return f"{self.degree}  {self.format_voicing_label()}"
+        acc = "\u266f" if self.accidental_shift > 0 else ("\u266d" if self.accidental_shift < 0 else "")
+        return f"{self.degree}{acc}  {self.format_voicing_label()}"
 
 
 def clamp_unit(val: float) -> float:
@@ -333,24 +346,69 @@ def _cos_bend_angle(
     return (v1x * v2x + v1y * v2y) / (n1 * n2)
 
 
+@dataclass(frozen=True)
+class _HandMotionFeatures:
+    """Palm-frame 2D tips, radial tip-to-wrist distances, and lateral thumb abduction metrics.
+
+    Invariant to whole-hand translation, camera zoom, AND wrist rotation/tilt so moving
+    your arm or tilting your wrist never blocks chord changes while any finger motion spikes.
+    """
+
+    palm_frame_tips: tuple[tuple[float, float], ...]
+    radial_dists: tuple[float, ...]
+    thumb_to_index_mcp: float
+    thumb_to_pinky_mcp: float
+
+
 def compute_palm_relative_fingertips(
     landmarks: Sequence[Point2D],
     aspect_ratio: float = 16.0 / 9.0,
 ) -> tuple[tuple[float, float], ...]:
-    """Return the 5 fingertips `(4, 8, 12, 16, 20)` in wrist-anchored, palm-scale-normalized coordinates.
+    """Return the 5 fingertips `(4, 8, 12, 16, 20)` in palm-frame normalized coordinates."""
+    return compute_hand_motion_features(landmarks, aspect_ratio).palm_frame_tips
 
-    Whole-arm translation cancels out (`tip - wrist`), while curling or unfolding any finger
-    produces a clean palm-scale-invariant velocity spike.
-    """
+
+def compute_hand_motion_features(
+    landmarks: Sequence[Point2D],
+    aspect_ratio: float = 16.0 / 9.0,
+) -> _HandMotionFeatures:
+    """Extract rotation/translation/scale-invariant 5-finger motion features."""
     assert len(landmarks) == NUM_HAND_LANDMARKS
     pts = [_metric_xy(lm, aspect_ratio) for lm in landmarks]
     wx, wy = pts[0]
-    palm_width = max(1e-6, _dist2d(pts[5], pts[17]))
-    palm_len = max(1e-6, _dist2d(pts[0], pts[9]))
+    im_x, im_y = pts[5]
+    mm_x, mm_y = pts[9]
+    pm_x, pm_y = pts[17]
+
+    palm_width = max(1e-6, _dist2d((im_x, im_y), (pm_x, pm_y)))
+    palm_len = max(1e-6, _dist2d((wx, wy), (mm_x, mm_y)))
     palm_scale = max(1e-5, 0.5 * (palm_width + palm_len))
-    return tuple(
-        ((pts[idx][0] - wx) / palm_scale, (pts[idx][1] - wy) / palm_scale)
-        for idx in FINGERTIP_INDICES
+
+    # Palm orthonormal basis aligned to wrist -> middle MCP (cancels wrist tilt rotation!)
+    ux = (mm_x - wx) / palm_len
+    uy = (mm_y - wy) / palm_len
+    rx = -uy
+    ry = ux
+
+    tips_local: list[tuple[float, float]] = []
+    radials: list[float] = []
+    for idx in FINGERTIP_INDICES:
+        dx = (pts[idx][0] - wx) / palm_scale
+        dy = (pts[idx][1] - wy) / palm_scale
+        lx = dx * rx + dy * ry
+        ly = dx * ux + dy * uy
+        tips_local.append((lx, ly))
+        radials.append(math.hypot(dx, dy))
+
+    thumb_tip = pts[4]
+    t_idx = _dist2d(thumb_tip, (im_x, im_y)) / palm_scale
+    t_pnk = _dist2d(thumb_tip, (pm_x, pm_y)) / palm_scale
+
+    return _HandMotionFeatures(
+        palm_frame_tips=tuple(tips_local),
+        radial_dists=tuple(radials),
+        thumb_to_index_mcp=t_idx,
+        thumb_to_pinky_mcp=t_pnk,
     )
 
 
@@ -487,6 +545,50 @@ def compute_wrist_tilt_deg(
     return math.degrees(math.atan2(dx, max(1e-5, dy_up)))
 
 
+def canonical_left_shape(fingers: FingerFlags) -> LeftShape:
+    """Strict canonical 5-finger Left-hand bitmask matcher (never falls back to raw finger counts).
+
+    Any non-canonical mid-transition pattern returns `'TRANSITION'` so the stabilizer holds
+    the currently committed chord instead of firing stray intermediate chords or accidental mutes.
+    """
+    t = fingers.thumb
+    i = fingers.index
+    m = fingers.middle
+    r = fingers.ring
+    p = fingers.pinky
+
+    if not t and not i and not m and not r and not p:
+        return "MUTE"
+    if i and not m and not r and not p:
+        return "I"
+    if i and m and not r and not p:
+        return "II"
+    if i and m and r and not p:
+        return "III"
+    if i and m and r and p:
+        return "V" if t else "IV"
+    if i and not m and not r and p:
+        return "VII" if t else "VI"
+    return "TRANSITION"
+
+
+def canonical_right_voicing(fingers: FingerFlags) -> VoicingKind | None:
+    """Strict canonical 4-finger Right-hand voicing matcher (returns `None` on non-canonical states)."""
+    i = fingers.index
+    m = fingers.middle
+    r = fingers.ring
+    p = fingers.pinky
+    if i and not m and not r and not p:
+        return "Root"
+    if i and m and not r and not p:
+        return "1st Inv"
+    if i and m and r and not p:
+        return "7th"
+    if i and m and r and p:
+        return "Dom7/Dim7"
+    return None
+
+
 def classify_left_hand(
     landmarks: Sequence[Point2D],
     *,
@@ -495,35 +597,19 @@ def classify_left_hand(
     prev_quality: ChordQuality = "Major",
     prev_fingers: FingerFlags | None = None,
 ) -> LeftHandReading:
-    """Classify Left Hand into scale degree (`Mute` or `I`..`VII`) and `Major`/`Minor`."""
+    """Classify Left Hand strictly via canonical 5-finger shape masks, wrist tilt, and palm Y."""
     fingers = detect_extended_fingers(
         landmarks, aspect_ratio, prev_flags=prev_fingers
     )
-
-    degree: ScaleDegree | None
-    if (
-        fingers.index
-        and fingers.pinky
-        and not fingers.middle
-        and not fingers.ring
-    ):
-        degree = "VII" if fingers.thumb else "VI"
-    else:
-        total = fingers.total_count
-        if total == 0:
-            degree = None
-        elif total == 1:
-            degree = "I"
-        elif total == 2:
-            degree = "II"
-        elif total == 3:
-            degree = "III"
-        elif total == 4:
-            degree = "IV"
-        else:
-            degree = "V"
+    shape = canonical_left_shape(fingers)
+    is_transition = shape == "TRANSITION"
+    degree: ScaleDegree | None = (
+        None if shape in ("MUTE", "TRANSITION") else shape
+    )
 
     inward_tilt_deg = compute_wrist_tilt_deg(landmarks, aspect_ratio)
+    palm_indices = (0, 5, 9, 13, 17)
+    palm_y = sum(landmarks[idx].y for idx in palm_indices) / len(palm_indices)
 
     if diatonic_lock and degree is not None:
         quality: ChordQuality = (
@@ -541,6 +627,8 @@ def classify_left_hand(
         tilt_deg=inward_tilt_deg,
         fingers=fingers,
         landmarks=tuple(landmarks),
+        is_transition=is_transition,
+        palm_y=palm_y,
     )
 
 
@@ -550,24 +638,12 @@ def classify_right_hand(
     aspect_ratio: float = 16.0 / 9.0,
     prev_fingers: FingerFlags | None = None,
 ) -> RightHandReading:
-    """Classify Right Hand into voicing, `-8ve` thumb shift, normalized Y height, and tilt filter."""
+    """Classify Right Hand via strict canonical voicing masks, thumb `-8ve`, height Y, and tilt."""
     fingers = detect_extended_fingers(
         landmarks, aspect_ratio, prev_flags=prev_fingers
     )
-    non_thumb = fingers.non_thumb_count
-
-    voicing: VoicingKind | None
-    if non_thumb == 0:
-        voicing = None
-    elif non_thumb == 1:
-        voicing = "Root"
-    elif non_thumb == 2:
-        voicing = "1st Inv"
-    elif non_thumb == 3:
-        voicing = "7th"
-    else:
-        voicing = "Dom7/Dim7"
-
+    voicing = canonical_right_voicing(fingers)
+    is_transition = voicing is None
     octave_shift = -1 if fingers.thumb else 0
 
     palm_indices = (0, 5, 9, 13, 17)
@@ -586,6 +662,7 @@ def classify_right_hand(
         palm_y=palm_y,
         fingers=fingers,
         landmarks=tuple(landmarks),
+        is_transition=is_transition,
     )
 
 
@@ -645,16 +722,16 @@ class _RightCandidate:
 
 
 class _HandMotionGate:
-    """Palm-relative fingertip velocity tracker (rejects mid-curl intermediate shapes)."""
+    """All-5-finger palm-normalized velocity gate (2D palm-frame + radial + lateral thumb)."""
 
     def __init__(self, aspect_ratio: float = 16.0 / 9.0) -> None:
         self.aspect_ratio = aspect_ratio
-        self._prev_tips: tuple[tuple[float, float], ...] | None = None
+        self._prev_feat: _HandMotionFeatures | None = None
         self._prev_ms: float | None = None
         self.smoothed_speed: float = 0.0
 
     def reset(self) -> None:
-        self._prev_tips = None
+        self._prev_feat = None
         self._prev_ms = None
         self.smoothed_speed = 0.0
 
@@ -668,38 +745,58 @@ class _HandMotionGate:
         if not tracking_updated:
             return self.smoothed_speed
 
-        tips = compute_palm_relative_fingertips(landmarks, self.aspect_ratio)
-        if self._prev_tips is None or self._prev_ms is None:
-            self._prev_tips = tips
+        feat = compute_hand_motion_features(landmarks, self.aspect_ratio)
+        if self._prev_feat is None or self._prev_ms is None:
+            self._prev_feat = feat
             self._prev_ms = now_ms
             self.smoothed_speed = 0.0
             return 0.0
 
         dt_s = max(0.008, min(0.25, (now_ms - self._prev_ms) * 0.001))
-        max_disp = max(
+        prev = self._prev_feat
+        max_2d = max(
             math.hypot(nx - px, ny - py)
-            for (nx, ny), (px, py) in zip(tips, self._prev_tips)
+            for (nx, ny), (px, py) in zip(feat.palm_frame_tips, prev.palm_frame_tips)
         )
+        max_radial = max(
+            abs(nr - pr)
+            for nr, pr in zip(feat.radial_dists, prev.radial_dists)
+        )
+        thumb_lat = max(
+            abs(feat.thumb_to_index_mcp - prev.thumb_to_index_mcp),
+            abs(feat.thumb_to_pinky_mcp - prev.thumb_to_pinky_mcp),
+        )
+        max_disp = max(max_2d, max_radial, thumb_lat)
         eff_disp = max(0.0, max_disp - FINGER_JITTER_DEADZONE)
-        raw_speed = eff_disp / dt_s
+        raw_speed = min(MAX_TRACKED_FINGER_SPEED, eff_disp / dt_s)
 
         alpha = 1.0 - math.exp(-dt_s / FINGER_SPEED_TAU_S)
         if raw_speed > self.smoothed_speed:
-            # Fast rise when fingers begin curling so motion gate engages immediately
             self.smoothed_speed = max(
-                raw_speed * 0.78,
+                raw_speed * 0.82,
                 self.smoothed_speed + alpha * (raw_speed - self.smoothed_speed),
             )
         else:
             self.smoothed_speed += alpha * (raw_speed - self.smoothed_speed)
 
-        self._prev_tips = tips
+        self._prev_feat = feat
         self._prev_ms = now_ms
         return self.smoothed_speed
 
 
+def map_dynamic_volume_curve(
+    raw_volume: float,
+    *,
+    floor: float = DEFAULT_DYNAMIC_VOLUME_FLOOR,
+    gamma: float = DYNAMIC_VOLUME_GAMMA,
+) -> float:
+    """Perceptual expressive volume swell mapping (`floor..=1.0`, default `0.08..=1.00`)."""
+    u = clamp_unit(raw_volume)
+    return clamp_unit(floor + (1.0 - floor) * (u**gamma))
+
+
 class GestureStabilizer:
-    """Palm-relative fingertip velocity gate + time-based dwell stabilizer (FPS-invariant)."""
+    """All-5-finger motion gate + strict canonical shape dwell + two-hand coalescing + Shift/Vol."""
 
     def __init__(
         self,
@@ -708,6 +805,7 @@ class GestureStabilizer:
         attack_dwell_ms: float = MUTE_TO_CHORD_DWELL_MS,
         mute_dwell_ms: float = CHORD_TO_MUTE_DWELL_MS,
         right_dwell_ms: float = RIGHT_VOICING_DWELL_MS,
+        coalesce_ms: float = TWO_HAND_COALESCE_MS,
         grace_period_ms: float = DEFAULT_GRACE_PERIOD_MS,
         motion_threshold: float = FINGER_MOTION_THRESHOLD,
         max_motion_hold_ms: float = MAX_MOTION_HOLD_MS,
@@ -724,6 +822,7 @@ class GestureStabilizer:
         self.attack_dwell_ms = attack_dwell_ms
         self.mute_dwell_ms = mute_dwell_ms
         self.right_dwell_ms = right_dwell_ms
+        self.coalesce_ms = max(0.0, coalesce_ms)
         self.grace_period_ms = grace_period_ms
         self.motion_threshold = motion_threshold
         self.max_motion_hold_ms = max_motion_hold_ms
@@ -734,6 +833,7 @@ class GestureStabilizer:
         self._left_pending = self._left_stable
         self._left_first_seen_ms: float = 0.0
         self._left_settled_since_ms: float = 0.0
+        self._left_ready_since_ms: float | None = None
         self._left_motion = _HandMotionGate(aspect_ratio=aspect_ratio)
         self._prev_left_fingers: FingerFlags | None = None
 
@@ -741,12 +841,17 @@ class GestureStabilizer:
         self._right_pending = self._right_stable
         self._right_first_seen_ms: float = 0.0
         self._right_settled_since_ms: float = 0.0
+        self._right_ready_since_ms: float | None = None
         self._right_motion = _HandMotionGate(aspect_ratio=aspect_ratio)
         self._prev_right_fingers: FingerFlags | None = None
         self._right_has_locked: bool = False
 
         self._last_left_seen_ms: float | None = None
         self._last_right_seen_ms: float | None = None
+
+        self._smoothed_left_y: float = 0.50
+        self._left_y_initialized: bool = False
+        self._accidental_shift: int = 0
 
         self._smoothed_volume: float = DEFAULT_FIXED_VOLUME
         self._smoothed_filter: float = DEFAULT_FIXED_FILTER
@@ -765,6 +870,10 @@ class GestureStabilizer:
     def prev_right_fingers(self) -> FingerFlags | None:
         return self._prev_right_fingers
 
+    @property
+    def accidental_shift(self) -> int:
+        return self._accidental_shift
+
     def _required_left_dwell_ms(self, cand: _LeftCandidate) -> float:
         if self._left_stable.degree is None and cand.degree is not None:
             return self.attack_dwell_ms
@@ -781,20 +890,28 @@ class GestureStabilizer:
         volume_dynamic: bool = True,
         filter_dynamic: bool = True,
         left_hand_only: bool = False,
+        accidental_shift_enabled: bool = False,
         tracking_updated: bool = True,
     ) -> StabilizedGestureState:
-        # 1. Right-hand expression (continuous & ungated) + velocity-gated voicing dwell
+        # 1. Right-hand expression (continuous & ungated) + 5-finger motion-gated voicing dwell
+        right_wants_commit = False
+        right_rem_ms: float | None = None
+
         if right is not None and not left_hand_only:
             self._last_right_seen_ms = now_ms
+            r_flipped = (
+                self._prev_right_fingers is not None
+                and right.fingers != self._prev_right_fingers
+            )
             self._prev_right_fingers = right.fingers
             r_speed = self._right_motion.observe(
                 right.landmarks, now_ms, tracking_updated=tracking_updated
             )
 
             if volume_dynamic:
-                mapped_vol = self.dynamic_volume_floor + (
-                    1.0 - self.dynamic_volume_floor
-                ) * clamp_unit(right.raw_volume)
+                mapped_vol = map_dynamic_volume_curve(
+                    right.raw_volume, floor=self.dynamic_volume_floor
+                )
                 if not self._volume_initialized:
                     self._smoothed_volume = mapped_vol
                     self._volume_initialized = True
@@ -812,40 +929,46 @@ class GestureStabilizer:
                         right.raw_filter - self._smoothed_filter
                     )
 
-            target_voic = (
-                right.voicing if right.voicing is not None else self._right_stable.voicing
-            )
-            r_cand = _RightCandidate(
-                voicing=target_voic, octave_shift=right.octave_shift
-            )
-            if not self._right_has_locked:
-                # Immediate initial voicing lock when right hand first enters frame
-                self._right_stable = r_cand
-                self._right_pending = r_cand
-                self._right_first_seen_ms = now_ms
+            if right.is_transition or right.voicing is None:
+                # Non-canonical right-hand state: hold committed voicing & reset settle timer
                 self._right_settled_since_ms = now_ms
-                self._right_has_locked = True
-            elif r_cand == self._right_stable:
-                self._right_pending = r_cand
-                self._right_first_seen_ms = now_ms
-                self._right_settled_since_ms = now_ms
-            elif r_cand != self._right_pending:
-                self._right_pending = r_cand
-                self._right_first_seen_ms = now_ms
-                self._right_settled_since_ms = now_ms
+                self._right_ready_since_ms = None
             else:
-                if r_speed > self.motion_threshold:
-                    self._right_settled_since_ms = now_ms
-                    if (now_ms - self._right_first_seen_ms) >= self.max_motion_hold_ms:
-                        self._right_stable = r_cand
-                elif (now_ms - self._right_settled_since_ms) >= self.right_dwell_ms:
+                r_cand = _RightCandidate(
+                    voicing=right.voicing, octave_shift=right.octave_shift
+                )
+                if not self._right_has_locked:
                     self._right_stable = r_cand
-
-            cand_voicing = self._right_stable.voicing
-            cand_octave = self._right_stable.octave_shift
+                    self._right_pending = r_cand
+                    self._right_first_seen_ms = now_ms
+                    self._right_settled_since_ms = now_ms
+                    self._right_ready_since_ms = None
+                    self._right_has_locked = True
+                elif r_cand == self._right_stable:
+                    self._right_pending = r_cand
+                    self._right_first_seen_ms = now_ms
+                    self._right_settled_since_ms = now_ms
+                    self._right_ready_since_ms = None
+                elif r_cand != self._right_pending or r_flipped:
+                    self._right_pending = r_cand
+                    self._right_first_seen_ms = now_ms
+                    self._right_settled_since_ms = now_ms
+                    self._right_ready_since_ms = None
+                else:
+                    if r_speed > self.motion_threshold:
+                        self._right_settled_since_ms = now_ms
+                        if (now_ms - self._right_first_seen_ms) >= self.max_motion_hold_ms:
+                            right_wants_commit = True
+                    else:
+                        elapsed_r = now_ms - self._right_settled_since_ms
+                        if elapsed_r >= self.right_dwell_ms:
+                            right_wants_commit = True
+                        else:
+                            right_rem_ms = self.right_dwell_ms - elapsed_r
         elif left_hand_only:
-            cand_voicing = "Root"
-            cand_octave = 0
+            self._right_stable = _RightCandidate(voicing="Root", octave_shift=0)
+            self._right_pending = self._right_stable
+            self._right_ready_since_ms = None
             self._right_motion.reset()
             self._prev_right_fingers = None
             self._right_has_locked = False
@@ -855,16 +978,12 @@ class GestureStabilizer:
             self._filter_initialized = False
         else:
             if (
-                self._last_right_seen_ms is not None
-                and (now_ms - self._last_right_seen_ms) <= self.grace_period_ms
+                self._last_right_seen_ms is None
+                or (now_ms - self._last_right_seen_ms) > self.grace_period_ms
             ):
-                cand_voicing = self._right_stable.voicing
-                cand_octave = self._right_stable.octave_shift
-            else:
-                cand_voicing = "Root"
-                cand_octave = 0
                 self._right_stable = _RightCandidate(voicing="Root", octave_shift=0)
                 self._right_pending = self._right_stable
+                self._right_ready_since_ms = None
                 self._right_motion.reset()
                 self._prev_right_fingers = None
                 self._right_has_locked = False
@@ -882,35 +1001,83 @@ class GestureStabilizer:
         if not filter_dynamic:
             self._smoothed_filter = DEFAULT_FIXED_FILTER
 
-        # 2. Left-hand chord degree & quality (velocity-gated + time-based dwell)
+        # 2. Left-hand canonical chord degree, quality & optional Accidental Shift
         in_grace = False
+        left_wants_commit = False
+        left_rem_ms: float | None = None
+
         if left is not None:
             self._last_left_seen_ms = now_ms
+            l_flipped = (
+                self._prev_left_fingers is not None
+                and left.fingers != self._prev_left_fingers
+            )
             self._prev_left_fingers = left.fingers
             l_speed = self._left_motion.observe(
                 left.landmarks, now_ms, tracking_updated=tracking_updated
             )
-            l_cand = _LeftCandidate(degree=left.degree, quality=left.quality)
 
-            if l_cand == self._left_stable:
-                self._left_pending = l_cand
-                self._left_first_seen_ms = now_ms
-                self._left_settled_since_ms = now_ms
-            elif l_cand != self._left_pending:
-                self._left_pending = l_cand
-                self._left_first_seen_ms = now_ms
-                self._left_settled_since_ms = now_ms
-                if self._required_left_dwell_ms(l_cand) <= 0.0 and l_speed <= self.motion_threshold:
-                    self._left_stable = l_cand
+            # Smooth Left palm Y and update Accidental Shift only when settled
+            if not self._left_y_initialized:
+                self._smoothed_left_y = left.palm_y
+                self._left_y_initialized = True
             else:
-                req_ms = self._required_left_dwell_ms(l_cand)
-                if l_speed > self.motion_threshold:
-                    # Mid-curl velocity spike: hold committed chord & reset dwell timer!
+                self._smoothed_left_y += 0.28 * (left.palm_y - self._smoothed_left_y)
+
+            if not accidental_shift_enabled:
+                self._accidental_shift = 0
+            elif l_speed <= self.motion_threshold and not left.is_transition:
+                ly = self._smoothed_left_y
+                if self._accidental_shift == 0:
+                    if ly < ACCIDENTAL_SHARP_ENTER_Y:
+                        self._accidental_shift = +1
+                    elif ly > ACCIDENTAL_FLAT_ENTER_Y:
+                        self._accidental_shift = -1
+                elif self._accidental_shift > 0:
+                    if ly > ACCIDENTAL_FLAT_ENTER_Y:
+                        self._accidental_shift = -1
+                    elif ly > ACCIDENTAL_SHARP_EXIT_Y:
+                        self._accidental_shift = 0
+                else:
+                    if ly < ACCIDENTAL_SHARP_ENTER_Y:
+                        self._accidental_shift = +1
+                    elif ly < ACCIDENTAL_FLAT_EXIT_Y:
+                        self._accidental_shift = 0
+
+            if left.is_transition:
+                # Non-canonical mid-transition bitmask: strictly HOLD committed chord!
+                self._left_settled_since_ms = now_ms
+                self._left_first_seen_ms = now_ms
+                self._left_ready_since_ms = None
+            else:
+                l_cand = _LeftCandidate(degree=left.degree, quality=left.quality)
+                if l_cand == self._left_stable:
+                    self._left_pending = l_cand
+                    self._left_first_seen_ms = now_ms
                     self._left_settled_since_ms = now_ms
-                    if (now_ms - self._left_first_seen_ms) >= self.max_motion_hold_ms:
-                        self._left_stable = l_cand
-                elif (now_ms - self._left_settled_since_ms) >= req_ms:
-                    self._left_stable = l_cand
+                    self._left_ready_since_ms = None
+                elif l_cand != self._left_pending or l_flipped:
+                    self._left_pending = l_cand
+                    self._left_first_seen_ms = now_ms
+                    self._left_settled_since_ms = now_ms
+                    self._left_ready_since_ms = None
+                    if (
+                        self._required_left_dwell_ms(l_cand) <= 0.0
+                        and l_speed <= self.motion_threshold
+                    ):
+                        left_wants_commit = True
+                else:
+                    req_ms = self._required_left_dwell_ms(l_cand)
+                    if l_speed > self.motion_threshold:
+                        self._left_settled_since_ms = now_ms
+                        if (now_ms - self._left_first_seen_ms) >= self.max_motion_hold_ms:
+                            left_wants_commit = True
+                    else:
+                        elapsed_l = now_ms - self._left_settled_since_ms
+                        if elapsed_l >= req_ms:
+                            left_wants_commit = True
+                        else:
+                            left_rem_ms = req_ms - elapsed_l
         else:
             if (
                 self._left_stable.degree is not None
@@ -923,8 +1090,36 @@ class GestureStabilizer:
                     degree=None, quality=self._left_stable.quality
                 )
                 self._left_pending = self._left_stable
+                self._left_ready_since_ms = None
                 self._left_motion.reset()
                 self._prev_left_fingers = None
+                self._left_y_initialized = False
+                self._accidental_shift = 0
+
+        # 3. Two-hand coalescing (up to 45 ms) so simultaneous chord + voicing changes commit cleanly together
+        if left_wants_commit:
+            if self._left_ready_since_ms is None:
+                self._left_ready_since_ms = now_ms
+            wait_for_right = (
+                right_rem_ms is not None
+                and 0.0 < right_rem_ms <= self.coalesce_ms
+                and (now_ms - self._left_ready_since_ms) < self.coalesce_ms
+            )
+            if not wait_for_right:
+                self._left_stable = self._left_pending
+                self._left_ready_since_ms = None
+
+        if right_wants_commit:
+            if self._right_ready_since_ms is None:
+                self._right_ready_since_ms = now_ms
+            wait_for_left = (
+                left_rem_ms is not None
+                and 0.0 < left_rem_ms <= self.coalesce_ms
+                and (now_ms - self._right_ready_since_ms) < self.coalesce_ms
+            )
+            if not wait_for_left:
+                self._right_stable = self._right_pending
+                self._right_ready_since_ms = None
 
         vol_out = clamp_unit(self._smoothed_volume)
         flt_out = clamp_unit(self._smoothed_filter)
@@ -934,13 +1129,14 @@ class GestureStabilizer:
         return StabilizedGestureState(
             degree=self._left_stable.degree,
             quality=self._left_stable.quality,
-            voicing=cand_voicing,
-            octave_shift=cand_octave,
+            voicing=self._right_stable.voicing,
+            octave_shift=self._right_stable.octave_shift,
             volume=vol_out,
             filter_cutoff=flt_out,
             left_present=left is not None,
             right_present=right is not None,
             in_grace_period=in_grace,
+            accidental_shift=self._accidental_shift if self._left_stable.degree is not None else 0,
         )
 
 
@@ -1364,6 +1560,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         usable_daw_midi_ports,
     )
     from vision.hud import GestureSynthHud, HudUiState, WaveOscReceiver
+    from vision.looper import LiveChordLooper, LooperSnapshot
     from vision.songbook import (
         DEFAULT_FREE_PLAY_BPM,
         MAX_GROOVE_BPM,
@@ -1375,6 +1572,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         PracticeSnapshot,
         SongSpec,
         cycle_groove_kind,
+        default_groove_for_preset,
         discover_songs,
         format_groove_hud_label,
         preset_index_for_name,
@@ -1467,11 +1665,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             preset_index=0,
             left_hand_only=False,
             diatonic_lock=True,
+            accidental_shift_enabled=False,
             vol_dynamic=False,
             flt_dynamic=True,
             practice=sample_practice,
             songs=built_in_songs,
-            ui=HudUiState(show_guide=False),
+            looper_snap=None,
+            groove_label="Groove: Sustain",
+            groove_active=False,
+            ui=HudUiState(show_guide=True),
             now_s=1.0,
         )
         print(
@@ -1520,13 +1722,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     stabilizer = GestureStabilizer(aspect_ratio=aspect_ratio)
     groove_engine = GrooveEngine()
-    groove_mode: GrooveKind = "off"
+    looper = LiveChordLooper()
+    preset_index = int(args.preset)
+    groove_mode: GrooveKind = default_groove_for_preset(preset_index)
+    groove_user_overridden: bool = False
     free_play_bpm: int = DEFAULT_FREE_PLAY_BPM
     prev_upper_notes: tuple[int, ...] | None = None
     last_det_seq: int = -1
 
-    # Beginner-friendly defaults: In-Key lock ON + comfortable Fixed 75% volume ON!
-    preset_index = int(args.preset)
+    # Beginner-friendly defaults: In-Key lock ON, Shift Off, comfortable Fixed 75% volume ON!
     master_volume = DEFAULT_FIXED_VOLUME
     play_mode: str = "Chords"  # 'Chords' | 'Theremin'
     theremin_scale_snap: bool = True
@@ -1537,12 +1741,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     theremin_last_gate_ms: float = -1e9
     left_hand_only = bool(args.one_hand)
     diatonic_lock = not bool(args.free_tilt)
+    accidental_shift_enabled = False
     vol_dynamic = bool(args.dynamic_vol)
     flt_dynamic = True
     swap_hands = bool(args.swap_hands)
     local_audio_enabled = True
-    auto_dismiss_armed = ui_state.show_guide
-    first_chord_since: float | None = None
 
     def _discover_usable_midi_ports() -> tuple[MidiPortEntry, ...]:
         env_raw = os.environ.get("CONDUCT_MIDI_PORTS")
@@ -1617,19 +1820,67 @@ def main(argv: Sequence[str] | None = None) -> int:
         if osc_bridge is not None:
             osc_bridge.send_local_audio(local_audio_enabled)
 
+    def select_preset_live(new_idx: int, now_elapsed: float) -> None:
+        nonlocal preset_index, groove_mode
+        if not (0 <= new_idx < len(PRESET_NAMES)):
+            return
+        preset_index = new_idx
+        ui_state.preset_banner_until = now_elapsed + 2.2
+        if osc_bridge is not None:
+            osc_bridge.send_preset(preset_index)
+        if practice_session is None and not groove_user_overridden:
+            groove_mode = default_groove_for_preset(preset_index)
+
     def toggle_play_mode_live() -> None:
         nonlocal play_mode, theremin_expr_ema, theremin_vib_ema, theremin_prev_snapped_midi
         play_mode = "Theremin" if play_mode == "Chords" else "Chords"
         theremin_expr_ema = 0.0
         theremin_vib_ema = 0.0
         theremin_prev_snapped_midi = -1
-        groove_engine.reset_and_silence(osc_bridge)
-        if osc_bridge is not None:
-            osc_bridge.silence_all_notes()
+        if play_mode == "Theremin":
+            # Keep active live chord loop running smoothly underneath the Theremin solo!
+            if not looper.is_playing:
+                groove_engine.reset_and_silence(osc_bridge)
+                if osc_bridge is not None:
+                    osc_bridge.silence_all_notes()
+        else:
+            if osc_bridge is not None:
+                osc_bridge.send_lead_note(-1)
+            if not looper.is_playing:
+                groove_engine.reset_and_silence(osc_bridge)
 
     def cycle_groove_live() -> None:
-        nonlocal groove_mode
+        nonlocal groove_mode, groove_user_overridden
         groove_mode = cycle_groove_kind(groove_mode)
+        groove_user_overridden = True
+
+    def toggle_loop_live(now_elapsed: float) -> None:
+        prev_phase = looper.phase
+        new_phase = looper.press_toggle(now_elapsed)
+        if prev_phase == "playing" and new_phase == "paused":
+            groove_engine.reset_and_silence(osc_bridge)
+
+    def clear_loop_live() -> None:
+        looper.clear()
+        groove_engine.reset_and_silence(osc_bridge)
+
+    def save_loop_live() -> None:
+        nonlocal songs_catalog
+        if not looper.has_loop:
+            return
+        cur_bpm = (
+            practice_session.song.bpm
+            if practice_session is not None
+            else free_play_bpm
+        )
+        saved = looper.save_as_song(
+            key_name=MUSICAL_KEYS[key_index],
+            preset_name=PRESET_NAMES[preset_index],
+            bpm=cur_bpm,
+            groove=groove_mode,
+        )
+        if saved is not None:
+            songs_catalog = list(discover_songs())
 
     def step_free_play_bpm(delta: int) -> None:
         nonlocal free_play_bpm
@@ -1662,7 +1913,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         song: SongSpec, *, now_elapsed: float, tutorial_defaults: bool = False
     ) -> None:
         nonlocal play_mode, key_index, preset_index, diatonic_lock, left_hand_only
-        nonlocal practice_session, groove_mode, prev_upper_notes
+        nonlocal practice_session, groove_mode, groove_user_overridden, prev_upper_notes
+        if looper.phase != "idle":
+            looper.clear()
+            groove_engine.reset_and_silence(osc_bridge)
         if play_mode != "Chords":
             play_mode = "Chords"
             groove_engine.reset_and_silence(osc_bridge)
@@ -1671,6 +1925,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         key_index = song.key_index
         preset_index = preset_index_for_name(song.recommended_preset)
         groove_mode = song.groove
+        groove_user_overridden = False
         prev_upper_notes = None
         ui_state.preset_banner_until = now_elapsed + 2.2
         if osc_bridge is not None:
@@ -1696,7 +1951,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tut = find_starter_tutorial()
         if tut is not None:
             load_song_into_practice(tut, now_elapsed=now_elapsed, tutorial_defaults=True)
-        ui_state.show_guide = False
+        # Keep edge-docked side guides visible so emerald target cues highlight live!
+        ui_state.show_guide = True
         ui_state.show_songbook = False
 
     def toggle_chord_recorder(now_elapsed: float) -> None:
@@ -1721,14 +1977,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             if saved is not None:
                 songs_catalog = list(discover_songs())
                 load_song_into_practice(saved, now_elapsed=now_elapsed)
-
-    # First-launch guided Avril Lavigne Tutorial auto-setup when opening Conduct fresh!
-    raw_cli = list(sys.argv[1:] if argv is None else argv)
-    user_overrode_key_or_preset = ("--key" in raw_cli) or ("--preset" in raw_cli)
-    if ui_state.show_guide and not user_overrode_key_or_preset:
-        starter = find_starter_tutorial()
-        if starter is not None:
-            load_song_into_practice(starter, now_elapsed=0.0, tutorial_defaults=True)
 
     window_title = "Conduct"
     cv2.namedWindow(window_title, cv2.WINDOW_NORMAL)
@@ -1814,6 +2062,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 volume_dynamic=vol_dynamic,
                 filter_dynamic=flt_dynamic,
                 left_hand_only=left_hand_only,
+                accidental_shift_enabled=accidental_shift_enabled,
                 tracking_updated=tracking_updated,
             )
 
@@ -1832,6 +2081,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 left_present=raw_state.left_present,
                 right_present=raw_state.right_present,
                 in_grace_period=raw_state.in_grace_period,
+                accidental_shift=raw_state.accidental_shift,
             )
 
             # Drain any async ChordPro imports or custom .sf2 selections before practice/groove tick
@@ -1882,11 +2132,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 quality=state.quality,
                 voicing=state.voicing,
                 octave_shift=state.octave_shift,
+                accidental_shift=state.accidental_shift,
                 prev_upper_notes=prev_upper_notes,
                 slash_bass_pc=active_slash_bass_pc,
             )
             if len(voiced.upper_notes) >= 3:
                 prev_upper_notes = voiced.upper_notes
+
+            active_bpm = (
+                practice_snap.effective_bpm
+                if practice_snap is not None
+                else free_play_bpm
+            )
+
+            # Live chord looper captures chords in Chord Mode and ticks continuously across BOTH modes!
+            if play_mode == "Chords":
+                looper.observe_live_chord(
+                    midi_notes=voiced.midi_notes,
+                    chord_symbol=voiced.chord_symbol,
+                    degree=state.degree,
+                    quality=state.quality,
+                    voicing=state.voicing,
+                    octave_shift=state.octave_shift,
+                    accidental_shift=state.accidental_shift,
+                    now_s=elapsed_s,
+                )
+            looper_snap: LooperSnapshot = looper.tick(elapsed_s)
 
             theremin_state: ThereminState | None = None
             if play_mode == "Theremin":
@@ -1950,6 +2221,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 theremin_prev_snapped_midi = theremin_state.snapped_midi
 
+                # Keep looped chord backing playing smoothly underneath the live Theremin solo!
+                if looper_snap.phase == "playing":
+                    groove_engine.tick(
+                        midi_notes=looper_snap.active_midi_notes,
+                        mode=groove_mode,
+                        bpm=active_bpm,
+                        now_s=elapsed_s,
+                        osc_bridge=osc_bridge,
+                        key_index=key_index,
+                    )
+
                 if osc_bridge is not None:
                     osc_bridge.send_lead_note(theremin_state.midi_note)
                     osc_bridge.update_lead_controls(
@@ -1971,13 +2253,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     and practice_snap.is_matching
                 ):
                     canon_step = practice_snap.step_index
-                active_bpm = (
-                    practice_snap.effective_bpm
-                    if practice_snap is not None
-                    else free_play_bpm
+                effective_chord_notes = (
+                    looper_snap.active_midi_notes
+                    if looper_snap.phase == "playing"
+                    else voiced.midi_notes
                 )
                 groove_engine.tick(
-                    midi_notes=voiced.midi_notes,
+                    midi_notes=effective_chord_notes,
                     mode=groove_mode,
                     bpm=active_bpm,
                     now_s=elapsed_s,
@@ -2001,21 +2283,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     octave_shift=state.octave_shift,
                     now_s=elapsed_s,
                 )
-
-            is_playing_anything = (
-                (theremin_state is not None and theremin_state.active)
-                if play_mode == "Theremin"
-                else (state.degree is not None)
-            )
-            if auto_dismiss_armed and ui_state.show_guide:
-                if is_playing_anything:
-                    if first_chord_since is None:
-                        first_chord_since = elapsed_s
-                    elif (elapsed_s - first_chord_since) >= 0.85:
-                        ui_state.show_guide = False
-                        auto_dismiss_armed = False
-                else:
-                    first_chord_since = None
 
             if args.debug and voiced.midi_notes != last_logged_notes:
                 print(
@@ -2047,6 +2314,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 master_volume=master_volume,
                 left_hand_only=left_hand_only,
                 diatonic_lock=diatonic_lock,
+                accidental_shift_enabled=accidental_shift_enabled,
                 vol_dynamic=vol_dynamic,
                 flt_dynamic=flt_dynamic,
                 midi_label=current_midi_hud_label(),
@@ -2058,8 +2326,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 songs=songs_catalog,
                 recording_active=recorder.recording,
                 recorded_count=recorder.recorded_count,
+                looper_snap=looper_snap,
                 groove_label=format_groove_hud_label(groove_mode),
-                groove_active=(groove_mode != "off"),
+                groove_active=(groove_mode != "sustain"),
                 free_play_bpm=free_play_bpm,
                 sf2_label=format_soundfont_hud_label(active_sf2_path),
                 soundfonts=soundfont_catalog,
@@ -2076,14 +2345,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             for cx, cy in ui_state.drain_clicks():
                 matched_action: str | None = None
                 for hb in reversed(hitboxes):
-                    if hb.action_id != "dismiss_guide" and hb.contains(cx, cy):
+                    if hb.contains(cx, cy):
                         matched_action = hb.action_id
                         break
-                if matched_action is None:
-                    for hb in hitboxes:
-                        if hb.action_id == "dismiss_guide" and hb.contains(cx, cy):
-                            matched_action = "dismiss_guide"
-                            break
 
                 if matched_action == "key_prev":
                     key_index = step_key_index(key_index, -1)
@@ -2091,16 +2355,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     key_index = step_key_index(key_index, +1)
                 elif matched_action == "start_tutorial":
                     start_complicated_tutorial(elapsed_s)
-                    auto_dismiss_armed = False
                 elif matched_action == "toggle_songs":
                     ui_state.show_songbook = not ui_state.show_songbook
                     if ui_state.show_songbook:
-                        ui_state.show_guide = False
                         ui_state.show_sf2_menu = False
                 elif matched_action == "toggle_sf2_menu":
                     ui_state.show_sf2_menu = not ui_state.show_sf2_menu
                     if ui_state.show_sf2_menu:
-                        ui_state.show_guide = False
                         ui_state.show_songbook = False
                 elif matched_action == "browse_sf2":
                     prompt_open_soundfont_async(
@@ -2116,8 +2377,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif matched_action == "stop_song":
                     practice_session = None
                     prev_upper_notes = None
+                    if not groove_user_overridden:
+                        groove_mode = default_groove_for_preset(preset_index)
                 elif matched_action == "cycle_groove":
                     cycle_groove_live()
+                elif matched_action == "toggle_loop":
+                    toggle_loop_live(elapsed_s)
+                elif matched_action == "clear_loop":
+                    clear_loop_live()
+                elif matched_action == "save_loop":
+                    save_loop_live()
                 elif matched_action == "bpm_down":
                     step_free_play_bpm(-4)
                 elif matched_action == "bpm_up":
@@ -2148,6 +2417,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     left_hand_only = not left_hand_only
                 elif matched_action == "toggle_diatonic":
                     diatonic_lock = not diatonic_lock
+                elif matched_action == "toggle_shift":
+                    accidental_shift_enabled = not accidental_shift_enabled
                 elif matched_action == "vol_down":
                     step_master_volume(-VOLUME_STEP, elapsed_s)
                 elif matched_action == "vol_up":
@@ -2163,16 +2434,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     toggle_local_synth_audio()
                 elif matched_action == "toggle_guide":
                     ui_state.show_guide = not ui_state.show_guide
-                    if ui_state.show_guide and practice_session is None:
-                        starter_g = find_starter_tutorial()
-                        if starter_g is not None:
-                            load_song_into_practice(
-                                starter_g, now_elapsed=elapsed_s, tutorial_defaults=True
-                            )
-                    auto_dismiss_armed = False
-                elif matched_action == "dismiss_guide":
-                    ui_state.show_guide = False
-                    auto_dismiss_armed = False
                 elif matched_action is not None and matched_action.startswith(
                     "select_song_"
                 ):
@@ -2193,11 +2454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         ui_state.show_sf2_menu = False
                 elif matched_action is not None and matched_action.startswith("preset_"):
                     new_idx = int(matched_action.split("_", 1)[1])
-                    if 0 <= new_idx < len(PRESET_NAMES):
-                        preset_index = new_idx
-                        ui_state.preset_banner_until = elapsed_s + 2.2
-                        if osc_bridge is not None:
-                            osc_bridge.send_preset(preset_index)
+                    select_preset_live(new_idx, elapsed_s)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
@@ -2207,10 +2464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif key == ord("]"):
                 key_index = step_key_index(key_index, +1)
             elif ord("1") <= key <= ord("7"):
-                preset_index = key - ord("1")
-                ui_state.preset_banner_until = elapsed_s + 2.2
-                if osc_bridge is not None:
-                    osc_bridge.send_preset(preset_index)
+                select_preset_live(key - ord("1"), elapsed_s)
             elif key in (ord("-"), ord("_")):
                 step_master_volume(-VOLUME_STEP, elapsed_s)
             elif key in (ord("+"), ord("=")):
@@ -2219,6 +2473,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 toggle_play_mode_live()
             elif key == ord("b"):
                 cycle_groove_live()
+            elif key == ord("l"):
+                toggle_loop_live(elapsed_s)
+            elif key == ord("L"):
+                clear_loop_live()
+            elif key == ord("S"):
+                save_loop_live()
+            elif key == ord("x"):
+                accidental_shift_enabled = not accidental_shift_enabled
             elif key in (ord(","), ord("<")):
                 step_free_play_bpm(-4)
             elif key in (ord("."), ord(">")):
@@ -2228,12 +2490,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif key == ord("s"):
                 ui_state.show_songbook = not ui_state.show_songbook
                 if ui_state.show_songbook:
-                    ui_state.show_guide = False
                     ui_state.show_sf2_menu = False
             elif key == ord("u"):
                 ui_state.show_sf2_menu = not ui_state.show_sf2_menu
                 if ui_state.show_sf2_menu:
-                    ui_state.show_guide = False
                     ui_state.show_songbook = False
             elif key == ord("r"):
                 toggle_chord_recorder(elapsed_s)
@@ -2252,12 +2512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 toggle_local_synth_audio()
             elif key == ord("h"):
                 swap_hands = not swap_hands
-            elif key in (ord("?"), ord("/"), ord("g"), ord(" ")):
-                if key == ord(" ") and not ui_state.show_guide:
-                    pass
-                else:
-                    ui_state.show_guide = not ui_state.show_guide
-                    auto_dismiss_armed = False
+            elif key in (ord("?"), ord("/"), ord("g")):
+                ui_state.show_guide = not ui_state.show_guide
             elif key == ord("i"):
                 ui_state.show_inspector = not ui_state.show_inspector
 

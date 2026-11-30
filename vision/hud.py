@@ -24,14 +24,16 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pythonosc.osc_packet import OscPacket
 
-from vision.gestures import Point2D, StabilizedGestureState, clamp_unit
+from vision.gestures import Point2D, ScaleDegree, StabilizedGestureState, VoicingKind, clamp_unit
 from vision.harmony import (
     PRESET_NAMES,
     ThereminState,
     VoicedChord,
     build_theremin_scale_rail,
+    diatonic_scale_chord_labels,
     parse_key_index,
 )
+from vision.looper import LooperSnapshot
 from vision.songbook import PracticeSnapshot, SongSpec
 
 LOCALHOST: str = "127.0.0.1"
@@ -190,6 +192,180 @@ def _build_glow_dot_u16(radius_outer: int = 12) -> tuple[np.ndarray, np.ndarray]
     return premul_u16, inv_alpha_u16
 
 
+def _render_golden_hand_icon(
+    *,
+    thumb: bool,
+    index: bool,
+    middle: bool,
+    ring: bool,
+    pinky: bool,
+    mirror_right: bool = False,
+    tone: str = "gold",  # "gold" | "bright" | "emerald"
+    size_px: int = 30,
+) -> np.ndarray:
+    """Render a crisp 2x-supersampled golden hand-gesture silhouette (`LANCZOS` downscaled to BGRA)."""
+    s = 2
+    dim = 64 * s
+    img = Image.new("RGBA", (dim, dim), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    if tone == "bright":
+        fill = (255, 234, 154, 255)
+        hi = (255, 250, 218, 255)
+        outline = (118, 84, 22, 240)
+        crease = (145, 104, 34, 210)
+    elif tone == "emerald":
+        fill = (128, 246, 178, 255)
+        hi = (212, 255, 228, 255)
+        outline = (24, 96, 56, 240)
+        crease = (36, 125, 74, 210)
+    else:
+        fill = (240, 198, 108, 244)
+        hi = (255, 232, 168, 240)
+        outline = (92, 66, 22, 225)
+        crease = (128, 92, 32, 200)
+
+    def sc(v: float) -> float:
+        return v * s
+
+    # 1. Extended fingers drawn cleanly behind palm seam (Left palm facing camera: pinky left -> index right)
+    finger_defs = (
+        (17.5, 34.0, 14.0, 6.2, pinky),
+        (25.5, 31.5, 8.5, 6.6, ring),
+        (34.0, 30.5, 5.5, 6.8, middle),
+        (42.5, 32.0, 9.5, 6.8, index),
+    )
+    for fx, base_y, tip_y, width, is_ext in finger_defs:
+        hw = width * 0.5
+        if is_ext:
+            # Outer bronze rim + warm golden capsule + inner sheen highlight
+            draw.rounded_rectangle(
+                (sc(fx - hw - 1.0), sc(tip_y - 1.0), sc(fx + hw + 1.0), sc(base_y + 4.0)),
+                radius=round(sc(hw + 1.0)),
+                fill=outline,
+            )
+            draw.rounded_rectangle(
+                (sc(fx - hw), sc(tip_y), sc(fx + hw), sc(base_y + 3.5)),
+                radius=round(sc(hw)),
+                fill=fill,
+            )
+            draw.rounded_rectangle(
+                (sc(fx - hw * 0.45), sc(tip_y + 2.0), sc(fx + hw * 0.2), sc(base_y - 2.0)),
+                radius=round(sc(hw * 0.3)),
+                fill=hi,
+            )
+
+    # 2. Thumb (extended diagonally out to right of Left palm)
+    if thumb:
+        t_pts = [
+            (sc(43.0), sc(47.0)),
+            (sc(57.5), sc(29.0)),
+        ]
+        draw.line(t_pts, fill=outline, width=round(sc(9.2)), joint="curve")
+        draw.ellipse(
+            (sc(53.0), sc(24.5), sc(62.0), sc(33.5)),
+            fill=outline,
+        )
+        draw.line(t_pts, fill=fill, width=round(sc(7.0)), joint="curve")
+        draw.ellipse(
+            (sc(54.0), sc(25.5), sc(61.0), sc(32.5)),
+            fill=fill,
+        )
+
+    # 3. Sculpted rounded palm + wrist base
+    draw.rounded_rectangle(
+        (sc(13.5), sc(31.5), sc(47.5), sc(57.5)),
+        radius=round(sc(11.0)),
+        fill=fill,
+        outline=outline,
+        width=round(sc(1.4)),
+    )
+    draw.rounded_rectangle(
+        (sc(22.0), sc(52.0), sc(39.0), sc(61.0)),
+        radius=round(sc(4.5)),
+        fill=fill,
+        outline=outline,
+        width=round(sc(1.2)),
+    )
+    # Soft palm sheen
+    draw.ellipse(
+        (sc(20.0), sc(37.0), sc(38.0), sc(51.0)),
+        fill=(hi[0], hi[1], hi[2], 70),
+    )
+
+    # 4. Curled finger knuckle bumps across top of palm (makes folded fingers unmistakable!)
+    for fx, base_y, _tip_y, width, is_ext in finger_defs:
+        if not is_ext:
+            hw = width * 0.52
+            draw.rounded_rectangle(
+                (sc(fx - hw), sc(base_y - 3.5), sc(fx + hw), sc(base_y + 4.5)),
+                radius=round(sc(hw)),
+                fill=fill,
+                outline=crease,
+                width=round(sc(1.3)),
+            )
+
+    # 5. Tucked thumb resting across palm when thumb=False
+    if not thumb:
+        draw.line(
+            [(sc(45.5), sc(46.0)), (sc(33.5), sc(41.5))],
+            fill=crease,
+            width=round(sc(8.2)),
+        )
+        draw.ellipse(
+            (sc(29.8), sc(37.6), sc(37.8), sc(45.6)),
+            fill=crease,
+        )
+        draw.line(
+            [(sc(45.0), sc(45.5)), (sc(34.0), sc(41.5))],
+            fill=fill,
+            width=round(sc(6.0)),
+        )
+        draw.ellipse(
+            (sc(30.8), sc(38.5), sc(37.0), sc(44.7)),
+            fill=fill,
+        )
+
+    if mirror_right:
+        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+
+    resized = img.resize((size_px, size_px), Image.Resampling.LANCZOS)
+    rgba = np.array(resized, dtype=np.uint8)
+    return rgba[..., [2, 1, 0, 3]].copy()
+
+
+def _build_hand_icon_bank(size_px: int = 30) -> dict[tuple[str, bool, str], np.ndarray]:
+    """Pre-bake all golden hand gesture silhouettes once at HUD initialization (0 ms/frame)."""
+    shapes: dict[str, tuple[bool, bool, bool, bool, bool]] = {
+        "I": (False, True, False, False, False),
+        "II": (False, True, True, False, False),
+        "III": (False, True, True, True, False),
+        "IV": (False, True, True, True, True),
+        "V": (True, True, True, True, True),
+        "VI": (False, True, False, False, True),
+        "VII": (True, True, False, False, True),
+        "low": (True, True, False, False, False),
+        "high": (False, True, False, False, False),
+        "fist": (False, False, False, False, False),
+        "open": (True, True, True, True, True),
+    }
+    bank: dict[tuple[str, bool, str], np.ndarray] = {}
+    for key, (t, i, m, r, p) in shapes.items():
+        for mirror_right in (False, True):
+            for tone in ("gold", "bright", "emerald"):
+                bank[(key, mirror_right, tone)] = _render_golden_hand_icon(
+                    thumb=t,
+                    index=i,
+                    middle=m,
+                    ring=r,
+                    pinky=p,
+                    mirror_right=mirror_right,
+                    tone=tone,
+                    size_px=size_px,
+                )
+    return bank
+
+
 def _blit_bgra_sprite(
     canvas_bgr: np.ndarray,
     sprite_bgra: np.ndarray,
@@ -297,6 +473,18 @@ class GestureSynthHud:
             ("segoeuib.ttf", "segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"),
             size_px=14,
         )
+        self._font_tiny = _load_font(
+            ("segoeuib.ttf", "segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"),
+            size_px=11,
+        )
+        self._font_symbol_sm = _load_font(
+            ("seguisym.ttf", "segoeuib.ttf", "DejaVuSans.ttf"),
+            size_px=12,
+        )
+        self._font_symbol_lg = _load_font(
+            ("seguisym.ttf", "segoeuib.ttf", "DejaVuSans.ttf"),
+            size_px=38,
+        )
         self._font_guide_title = _load_font(
             ("georgia.ttf", "segoeuib.ttf", "arialbd.ttf"),
             size_px=26,
@@ -312,8 +500,12 @@ class GestureSynthHud:
 
         self._text_cache: OrderedDict[tuple[object, ...], np.ndarray] = OrderedDict()
         self._pill_cache: OrderedDict[tuple[object, ...], np.ndarray] = OrderedDict()
+        self._hand_icons: dict[tuple[str, bool, str], np.ndarray] = _build_hand_icon_bank(
+            size_px=30
+        )
         self._guide_card_cache: tuple[int, int, np.ndarray] | None = None
         self.hitboxes: list[HitBox] = []
+        self.last_layout_boxes: dict[str, tuple[int, int, int, int]] = {}
 
         self._ensure_vignette(width, height)
 
@@ -394,6 +586,9 @@ class GestureSynthHud:
             "roman": self._font_roman,
             "subtitle": self._font_subtitle,
             "pill": self._font_pill,
+            "tiny": self._font_tiny,
+            "symbol_sm": self._font_symbol_sm,
+            "symbol_lg": self._font_symbol_lg,
             "guide_title": self._font_guide_title,
             "guide_head": self._font_guide_head,
             "guide_body": self._font_guide_body,
@@ -446,6 +641,7 @@ class GestureSynthHud:
         master_volume: float = 0.75,
         left_hand_only: bool = False,
         diatonic_lock: bool = True,
+        accidental_shift_enabled: bool = False,
         vol_dynamic: bool = False,
         flt_dynamic: bool = True,
         midi_label: str = "MIDI: Off",
@@ -457,7 +653,8 @@ class GestureSynthHud:
         songs: Sequence[SongSpec] = (),
         recording_active: bool = False,
         recorded_count: int = 0,
-        groove_label: str = "Groove: Off",
+        looper_snap: LooperSnapshot | None = None,
+        groove_label: str = "Groove: Sustain",
         groove_active: bool = False,
         free_play_bpm: int = 82,
         sf2_label: str = "SF2: GeneralUser",
@@ -473,6 +670,7 @@ class GestureSynthHud:
         h, w = canvas_bgr.shape[:2]
         self._ensure_vignette(w, h)
         assert self._top_vignette_u8 is not None and self._bot_vignette_u8 is not None
+        self.last_layout_boxes = {}
 
         # 1. C++ SIMD in-place vignette on narrow top & bottom strips (zero float32 allocations)
         top_roi = canvas_bgr[: self._top_vig_h]
@@ -484,14 +682,16 @@ class GestureSynthHud:
         self._draw_glowing_landmarks(canvas_bgr, hand_landmarks_by_side)
 
         is_theremin = play_mode == "Theremin"
+        loop_playing = looper_snap is not None and looper_snap.phase == "playing"
         wave_active = (
-            (theremin_state is not None and theremin_state.active)
+            (theremin_state is not None and theremin_state.active) or loop_playing
             if is_theremin
-            else (state.degree is not None)
+            else (state.degree is not None or loop_playing)
         )
 
         # 3. Tight-ROI bottom glowing magenta/purple oscilloscope ribbon
         self._draw_glowing_waveform(canvas_bgr, wave_samples, active=wave_active)
+        self.last_layout_boxes["waveform"] = (0, h - 125, w, h)
 
         # 4. Centered serif Roman numeral (Chords) OR Theremin Pitch + Right-edge Pitch Rail
         if is_theremin and theremin_state is not None:
@@ -521,6 +721,7 @@ class GestureSynthHud:
             show_vol_toast=(now_s <= ui.volume_banner_until),
             left_hand_only=left_hand_only,
             diatonic_lock=diatonic_lock,
+            accidental_shift_enabled=accidental_shift_enabled,
             vol_dynamic=vol_dynamic,
             flt_dynamic=flt_dynamic,
             midi_label=midi_label,
@@ -530,12 +731,14 @@ class GestureSynthHud:
             has_active_song=(practice is not None),
             recording_active=recording_active,
             recorded_count=recorded_count,
+            looper_snap=looper_snap,
             groove_label=groove_label,
             groove_active=groove_active,
             free_play_bpm=free_play_bpm,
             sf2_label=sf2_label,
             show_sf2_menu=ui.show_sf2_menu,
             show_guide=ui.show_guide,
+            now_s=now_s,
             mouse_xy=(ui.mouse_x, ui.mouse_y),
         )
         self._draw_top_right_presets(
@@ -548,11 +751,10 @@ class GestureSynthHud:
             mouse_xy=(ui.mouse_x, ui.mouse_y),
         )
 
-        # 5b. Guided Practice Strip at top-center (when a song is active and guide/drawer not covering it)
+        # 5b. Guided Practice Strip at top-center (always playable alongside edge-docked side guides!)
         if (
             practice is not None
             and not is_theremin
-            and not ui.show_guide
             and not ui.show_songbook
             and not ui.show_sf2_menu
         ):
@@ -563,8 +765,31 @@ class GestureSynthHud:
                 mouse_xy=(ui.mouse_x, ui.mouse_y),
             )
 
-        # 5c. Translucent Songbook Drawer (`s` key or `Songs` pill)
-        if ui.show_songbook and not ui.show_guide:
+        # 5c. Live vertical `Vol: Hand Y` meter in Chord Mode (coordinated cleanly with Right Guide)
+        if not is_theremin and vol_dynamic:
+            self._draw_vertical_volume_meter(
+                canvas_bgr,
+                volume=state.volume,
+                right_guide_visible=ui.show_guide,
+            )
+
+        # 6. Edge-docked playable side guides (`LEFT HAND` & `RIGHT HAND` — zero center obstruction!)
+        if ui.show_guide:
+            self._draw_side_guides(
+                canvas_bgr,
+                key_name=voiced.key_name,
+                play_mode=play_mode,
+                state=state,
+                practice=practice,
+                diatonic_lock=diatonic_lock,
+                accidental_shift_enabled=accidental_shift_enabled,
+                left_drawer_open=(ui.show_songbook or ui.show_sf2_menu),
+                hitboxes=hitboxes,
+                mouse_xy=(ui.mouse_x, ui.mouse_y),
+            )
+
+        # 5d. Translucent Songbook Drawer (`s` key or `Songs` pill)
+        if ui.show_songbook:
             self._draw_songbook_drawer(
                 canvas_bgr,
                 songs=songs,
@@ -574,20 +799,12 @@ class GestureSynthHud:
                 mouse_xy=(ui.mouse_x, ui.mouse_y),
             )
 
-        # 5d. Translucent SoundFont `.sf2` Hot-Swap Drawer (`u` key or `SF2` pill)
-        if ui.show_sf2_menu and not ui.show_guide:
+        # 5e. Translucent SoundFont `.sf2` Hot-Swap Drawer (`u` key or `SF2` pill)
+        if ui.show_sf2_menu:
             self._draw_sf2_drawer(
                 canvas_bgr,
                 soundfonts=soundfonts,
                 active_sf2_path=active_sf2_path,
-                hitboxes=hitboxes,
-                mouse_xy=(ui.mouse_x, ui.mouse_y),
-            )
-
-        # 6. Optional `?` Visual Gesture Cheat Sheet overlay
-        if ui.show_guide:
-            self._draw_guide_overlay(
-                canvas_bgr,
                 hitboxes=hitboxes,
                 mouse_xy=(ui.mouse_x, ui.mouse_y),
             )
@@ -735,6 +952,15 @@ class GestureSynthHud:
         ry = h - 178
         _blit_bgra_sprite(canvas, roman_sprite, rx, ry)
 
+        if voiced.accidental_shift != 0:
+            acc_char = "\u266f" if voiced.accidental_shift > 0 else "\u266d"
+            acc_sp = self._get_text_sprite(
+                acc_char, "symbol_lg", (255, 228, 138, 255), shadow=True
+            )
+            _blit_bgra_sprite(
+                canvas, acc_sp, rx + roman_sprite.shape[1] - 6, ry + 6
+            )
+
         sub_text = f"{voiced.subtitle}   \u2022   {voiced.chord_symbol}"
         sub_rgba = (
             (248, 244, 234, 235)
@@ -809,6 +1035,12 @@ class GestureSynthHud:
         rail_h = rail_y1 - rail_y0
         if rail_h < 180 or rail_x0 < 200:
             return
+        self.last_layout_boxes["theremin_rail"] = (
+            rail_x0,
+            rail_y0,
+            rail_x0 + rail_w,
+            rail_y1,
+        )
 
         bg = self._get_pill_bgra(
             rail_w,
@@ -931,6 +1163,7 @@ class GestureSynthHud:
         show_vol_toast: bool,
         left_hand_only: bool,
         diatonic_lock: bool,
+        accidental_shift_enabled: bool,
         vol_dynamic: bool,
         flt_dynamic: bool,
         midi_label: str,
@@ -940,12 +1173,14 @@ class GestureSynthHud:
         has_active_song: bool,
         recording_active: bool,
         recorded_count: int,
+        looper_snap: LooperSnapshot | None,
         groove_label: str,
         groove_active: bool,
         free_play_bpm: int,
         sf2_label: str,
         show_sf2_menu: bool,
         show_guide: bool,
+        now_s: float,
         mouse_xy: tuple[int, int],
     ) -> None:
         x = 18
@@ -953,7 +1188,7 @@ class GestureSynthHud:
         row1_h = 30
         row2_y = 50
         row2_h = 28
-        gap = 6
+        gap = 5
         is_theremin = play_mode == "Theremin"
 
         # Row 1 — Core Instrument Controls
@@ -967,7 +1202,7 @@ class GestureSynthHud:
                 action_id="key_prev",
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
-                pad_x=8,
+                pad_x=7,
                 height=row1_h,
             )
             + 2
@@ -982,7 +1217,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=True,
-                pad_x=10,
+                pad_x=9,
                 height=row1_h,
             )
             + 2
@@ -996,7 +1231,7 @@ class GestureSynthHud:
                 action_id="key_next",
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
-                pad_x=8,
+                pad_x=7,
                 height=row1_h,
             )
             + gap
@@ -1013,6 +1248,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=is_theremin,
+                pad_x=9,
                 height=row1_h,
             )
             + gap
@@ -1029,12 +1265,13 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=left_hand_only,
+                pad_x=9,
                 height=row1_h,
             )
             + gap
         )
 
-        # Scale-Snap vs Glide (in Theremin) OR In-Key vs Tilt Maj/Min (in Chords)
+        # Scale-Snap vs Glide (in Theremin) OR In-Key + Shift: ±1 (in Chords)
         if is_theremin:
             x = (
                 self._draw_pill_button(
@@ -1046,6 +1283,7 @@ class GestureSynthHud:
                     hitboxes=hitboxes,
                     mouse_xy=mouse_xy,
                     active_gold=theremin_snap,
+                    pad_x=9,
                     height=row1_h,
                 )
                 + gap
@@ -1061,6 +1299,22 @@ class GestureSynthHud:
                     hitboxes=hitboxes,
                     mouse_xy=mouse_xy,
                     active_gold=diatonic_lock,
+                    pad_x=9,
+                    height=row1_h,
+                )
+                + gap
+            )
+            x = (
+                self._draw_pill_button(
+                    canvas,
+                    x=x,
+                    y=y,
+                    label="Shift: \u00b11" if accidental_shift_enabled else "Shift: Off",
+                    action_id="toggle_shift",
+                    hitboxes=hitboxes,
+                    mouse_xy=mouse_xy,
+                    active_gold=accidental_shift_enabled,
+                    pad_x=8,
                     height=row1_h,
                 )
                 + gap
@@ -1084,7 +1338,7 @@ class GestureSynthHud:
                 action_id="vol_down",
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
-                pad_x=8,
+                pad_x=7,
                 height=row1_h,
             )
             + 2
@@ -1099,7 +1353,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=(vol_dynamic or show_vol_toast),
-                pad_x=9,
+                pad_x=8,
                 height=row1_h,
             )
             + 2
@@ -1113,7 +1367,7 @@ class GestureSynthHud:
                 action_id="vol_up",
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
-                pad_x=8,
+                pad_x=7,
                 height=row1_h,
             )
             + gap
@@ -1130,13 +1384,14 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=flt_dynamic,
+                pad_x=8,
                 height=row1_h,
             )
             + gap
         )
 
-        # `?` Visual Gesture Guide button
-        self._draw_pill_button(
+        # `?` Edge-Docked Side Guides toggle button
+        row1_x1 = self._draw_pill_button(
             canvas,
             x=x,
             y=y,
@@ -1145,10 +1400,12 @@ class GestureSynthHud:
             hitboxes=hitboxes,
             mouse_xy=mouse_xy,
             active_gold=show_guide,
+            pad_x=8,
             height=row1_h,
         )
+        self.last_layout_boxes["row1"] = (18, y, row1_x1, y + row1_h)
 
-        # Row 2 — Songbook, Recorder & Output Routing
+        # Row 2 — Songbook, Live Chord Looper, Recorder, Groove & Output Routing
         rx = 18
         rx = (
             self._draw_pill_button(
@@ -1160,11 +1417,94 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=(show_songbook or has_active_song),
-                pad_x=11,
+                pad_x=9,
                 height=row2_h,
             )
             + gap
         )
+
+        # Live Chord Looper pill (`l` key; always visible when active even in Theremin solo mode!)
+        l_phase = looper_snap.phase if looper_snap is not None else "idle"
+        if not is_theremin or l_phase != "idle":
+            if l_phase == "idle":
+                loop_lbl = "Loop"
+                loop_gold = False
+            elif l_phase == "armed":
+                loop_lbl = "   Loop: 1st"
+                loop_gold = True
+            elif l_phase == "recording":
+                dur_t = looper_snap.duration_s if looper_snap is not None else 0.0
+                loop_lbl = f"   Loop {dur_t:.1f}s"
+                loop_gold = True
+            elif l_phase == "playing":
+                sym = (
+                    looper_snap.active_symbol
+                    if (looper_snap is not None and looper_snap.active_symbol)
+                    else "Play"
+                )
+                loop_lbl = f"Loop: {sym}"
+                loop_gold = True
+            else:
+                loop_lbl = "Loop: Pause"
+                loop_gold = False
+
+            loop_x0 = rx
+            loop_x1 = self._draw_pill_button(
+                canvas,
+                x=rx,
+                y=row2_y,
+                label=loop_lbl,
+                action_id="toggle_loop",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=loop_gold,
+                pad_x=9,
+                height=row2_h,
+            )
+            # Pulsing crimson recording dot OR slim gold playhead progress bar across Loop pill!
+            if l_phase in ("armed", "recording"):
+                pulse = 0.55 + 0.45 * math.sin(now_s * 7.0)
+                dot_r = round(140 + 115 * pulse)
+                cv2.circle(
+                    canvas,
+                    (loop_x0 + 11, row2_y + row2_h // 2),
+                    4,
+                    (58, 52, dot_r),
+                    -1,
+                    cv2.LINE_AA,
+                )
+            elif l_phase in ("playing", "paused") and looper_snap is not None:
+                bar_span = max(8, (loop_x1 - loop_x0) - 10)
+                fill_px = max(3, round(bar_span * clamp_unit(looper_snap.progress)))
+                bar_col = (128, 218, 255) if l_phase == "playing" else (140, 145, 162)
+                cv2.line(
+                    canvas,
+                    (loop_x0 + 5, row2_y + row2_h - 3),
+                    (loop_x0 + 5 + fill_px, row2_y + row2_h - 3),
+                    bar_col,
+                    2,
+                    cv2.LINE_AA,
+                )
+            rx = loop_x1 + 2
+
+            if l_phase in ("playing", "paused"):
+                rx = (
+                    self._draw_pill_button(
+                        canvas,
+                        x=rx,
+                        y=row2_y,
+                        label="\u00d7",
+                        action_id="clear_loop",
+                        hitboxes=hitboxes,
+                        mouse_xy=mouse_xy,
+                        pad_x=7,
+                        height=row2_h,
+                    )
+                    + gap
+                )
+            else:
+                rx = loop_x1 + gap
+
         if not is_theremin:
             rec_label = (
                 f"\u25a0 Stop ({recorded_count})"
@@ -1181,7 +1521,7 @@ class GestureSynthHud:
                     hitboxes=hitboxes,
                     mouse_xy=mouse_xy,
                     active_gold=recording_active,
-                    pad_x=10,
+                    pad_x=8,
                     height=row2_h,
                 )
                 + gap
@@ -1196,7 +1536,7 @@ class GestureSynthHud:
                     hitboxes=hitboxes,
                     mouse_xy=mouse_xy,
                     active_gold=groove_active,
-                    pad_x=10,
+                    pad_x=8,
                     height=row2_h,
                 )
                 + gap
@@ -1211,7 +1551,7 @@ class GestureSynthHud:
                         action_id="bpm_down",
                         hitboxes=hitboxes,
                         mouse_xy=mouse_xy,
-                        pad_x=7,
+                        pad_x=6,
                         height=row2_h,
                     )
                     + 2
@@ -1226,7 +1566,7 @@ class GestureSynthHud:
                         hitboxes=hitboxes,
                         mouse_xy=mouse_xy,
                         active_gold=True,
-                        pad_x=8,
+                        pad_x=7,
                         height=row2_h,
                     )
                     + 2
@@ -1240,7 +1580,7 @@ class GestureSynthHud:
                         action_id="bpm_up",
                         hitboxes=hitboxes,
                         mouse_xy=mouse_xy,
-                        pad_x=7,
+                        pad_x=6,
                         height=row2_h,
                     )
                     + gap
@@ -1255,7 +1595,7 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=show_sf2_menu,
-                pad_x=10,
+                pad_x=8,
                 height=row2_h,
             )
             + gap
@@ -1270,23 +1610,24 @@ class GestureSynthHud:
                 hitboxes=hitboxes,
                 mouse_xy=mouse_xy,
                 active_gold=midi_active,
-                pad_x=10,
+                pad_x=8,
                 height=row2_h,
             )
             + gap
         )
-        self._draw_pill_button(
+        row2_x1 = self._draw_pill_button(
             canvas,
             x=rx,
             y=row2_y,
-            label="Synth Audio: On" if local_audio_enabled else "Synth Audio: Off",
+            label="Audio: On" if local_audio_enabled else "Audio: Off",
             action_id="toggle_local_audio",
             hitboxes=hitboxes,
             mouse_xy=mouse_xy,
             active_gold=local_audio_enabled,
-            pad_x=10,
+            pad_x=8,
             height=row2_h,
         )
+        self.last_layout_boxes["row2"] = (18, row2_y, row2_x1, row2_y + row2_h)
 
     def _draw_practice_strip(
         self,
@@ -1303,6 +1644,7 @@ class GestureSynthHud:
         strip_h = 98
         sx = (w - strip_w) // 2
         sy = 86
+        self.last_layout_boxes["practice_strip"] = (sx, sy, sx + strip_w, sy + strip_h)
 
         panel = self._get_pill_bgra(
             strip_w,
@@ -1811,131 +2153,367 @@ class GestureSynthHud:
                 fill_w, 4, fill_bgr=fill_bgr, alpha_u8=225, border_rgba=None, radius=2
             )
             _blit_bgra_sprite(canvas, fg_bar, right_edge - fill_w, my0)
+        self.last_layout_boxes["presets"] = (right_edge - 64, top_y, right_edge + 4, meter_y + 14)
 
-    def _get_guide_card_bgra(self, card_w: int, card_h: int) -> np.ndarray:
-        if (
-            self._guide_card_cache is not None
-            and self._guide_card_cache[0] == card_w
-            and self._guide_card_cache[1] == card_h
-        ):
-            return self._guide_card_cache[2]
-
-        img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-
-        draw.rounded_rectangle(
-            (0, 0, card_w - 1, card_h - 1),
-            radius=20,
-            fill=(16, 18, 26, 224),
-            outline=(255, 222, 138, 120),
-            width=1,
-        )
-
-        draw.text(
-            (32, 24),
-            "How to Play Conduct",
-            font=self._font_guide_title,
-            fill=(255, 226, 142, 255),
-        )
-        draw.text(
-            (32, 58),
-            "Hold your palms toward the camera. Play immediately with your Left hand, or shape chords with both hands.",
-            font=self._font_guide_body,
-            fill=(210, 216, 228, 235),
-        )
-
-        draw.line((32, 92, card_w - 32, 92), fill=(255, 255, 255, 38), width=1)
-
-        col1_x = 32
-        col2_x = card_w // 2 + 24
-        draw.text(
-            (col1_x, 108),
-            "LEFT HAND  \u2014  Scale Degree (I \u2013 VII)",
-            font=self._font_guide_head,
-            fill=(255, 224, 138, 255),
-        )
-        left_rows = (
-            ("1 \u2013 5 Fingers", "Chords  I,  II,  III,  IV,  V"),
-            ("Index + Pinky", "Chord  VI  (rock horns)"),
-            ("Index + Pinky + Thumb", "Chord  VII"),
-            ("Closed Fist", "Mute / Silence"),
-            ("Wrist Tilt  [d]", "In-Key (default) or Free Major/Minor"),
-        )
-        for i, (k_txt, v_txt) in enumerate(left_rows):
-            ry = 140 + i * 30
-            draw.text((col1_x, ry), k_txt, font=self._font_guide_head, fill=(242, 245, 252, 245))
-            draw.text((col1_x + 198, ry), v_txt, font=self._font_guide_body, fill=(186, 195, 212, 235))
-
-        draw.text(
-            (col2_x, 108),
-            "RIGHT HAND  \u2014  Voicing & Expression",
-            font=self._font_guide_head,
-            fill=(242, 150, 235, 255),
-        )
-        right_rows = (
-            ("1 Finger", "Root Triad"),
-            ("2 Fingers", "1st Inversion  (3rd in bass)"),
-            ("3 Fingers", "7th Chord  (Maj7 / Min7)"),
-            ("4 Fingers", "Dom7  (Major)  /  Dim7  (Minor)"),
-            ("Thumb Extended", "Drop Octave  (-8ve)"),
-            ("Tilt Wrist  [f]", "Sweep Warm / Bright Tone Filter"),
-        )
-        for i, (k_txt, v_txt) in enumerate(right_rows):
-            ry = 140 + i * 30
-            draw.text((col2_x, ry), k_txt, font=self._font_guide_head, fill=(242, 245, 252, 245))
-            draw.text((col2_x + 162, ry), v_txt, font=self._font_guide_body, fill=(186, 195, 212, 235))
-
-        foot_y = card_h - 42
-        draw.line((32, foot_y - 12, card_w - 32, foot_y - 12), fill=(255, 255, 255, 32), width=1)
-        draw.text(
-            (32, foot_y),
-            "Keys:  [ / ] Key  \u2022  1\u20137 Presets  \u2022  b Groove  \u2022  t Theremin  \u2022  m 1-Hand  \u2022  Click or Space / ? to close",
-            font=self._font_guide_body,
-            fill=(255, 224, 145, 235),
-        )
-
-        rgba_arr = np.array(img, dtype=np.uint8)
-        bgra_arr = rgba_arr[..., [2, 1, 0, 3]].copy()
-        self._guide_card_cache = (card_w, card_h, bgra_arr)
-        return bgra_arr
-
-    def _draw_guide_overlay(
+    def _draw_vertical_volume_meter(
         self,
         canvas: np.ndarray,
         *,
-        hitboxes: list[HitBox],
-        mouse_xy: tuple[int, int] = (-1, -1),
+        volume: float,
+        right_guide_visible: bool,
     ) -> None:
+        """Minimal translucent vertical volume swell meter along the right edge when `Vol: Hand Y` is active."""
         h, w = canvas.shape[:2]
-        card_w = min(w - 64, 930)
-        card_h = min(h - 120, 386)
-        if card_w < 400 or card_h < 240:
+        meter_w = 26
+        x0 = (w - 16 - 128 - 10 - meter_w) if right_guide_visible else (w - 16 - meter_w)
+        y0 = 124
+        meter_h = min(344, max(180, h - 260))
+        y1 = y0 + meter_h
+        if x0 < 200 or y1 > h - 132:
             return
-        cx = (w - card_w) // 2
-        cy = max(62, (h - card_h) // 2 - 20)
+        self.last_layout_boxes["vol_meter"] = (x0, y0, x0 + meter_w, y1)
 
-        card_bgra = self._get_guide_card_bgra(card_w, card_h)
-        _blit_bgra_sprite(canvas, card_bgra, cx, cy)
-
-        # Prominent 1-click Avril Lavigne Starter Tutorial CTA at top-right of the guide card!
-        cta_label = "Start Tutorial (Complicated) \u2192"
-        cta_sp = self._get_text_sprite(
-            cta_label, "pill", (255, 232, 148, 255), shadow=False
+        bg = self._get_pill_bgra(
+            meter_w,
+            meter_h,
+            fill_bgr=(16, 18, 26),
+            alpha_u8=172,
+            border_rgba=(140, 210, 245, 130),
+            radius=10,
         )
-        cta_w = cta_sp.shape[1] + 28
-        self._draw_pill_button(
+        _blit_bgra_sprite(canvas, bg, x0, y0)
+
+        head_sp = self._get_text_sprite("VOL", "tiny", (180, 224, 248, 225), shadow=False)
+        _blit_bgra_sprite(canvas, head_sp, x0 + (meter_w - head_sp.shape[1]) // 2, y0 + 5)
+
+        pct_txt = f"{round(clamp_unit(volume) * 100.0)}"
+        pct_sp = self._get_text_sprite(pct_txt, "tiny", (255, 228, 146, 240), shadow=False)
+        _blit_bgra_sprite(
             canvas,
-            x=cx + card_w - 30 - cta_w,
-            y=cy + 20,
-            label=cta_label,
-            action_id="start_tutorial",
-            hitboxes=hitboxes,
-            mouse_xy=mouse_xy,
-            active_gold=True,
-            pad_x=14,
-            height=34,
+            pct_sp,
+            x0 + (meter_w - pct_sp.shape[1]) // 2,
+            y1 - pct_sp.shape[0] - 5,
         )
-        hitboxes.append(HitBox("dismiss_guide", cx, cy, cx + card_w, cy + card_h))
+
+        track_x0 = x0 + 9
+        track_w = 8
+        track_y0 = y0 + 22
+        track_y1 = y1 - 24
+        track_h = max(20, track_y1 - track_y0)
+        track_bg = self._get_pill_bgra(
+            track_w, track_h, fill_bgr=(36, 40, 54), alpha_u8=195, border_rgba=None, radius=4
+        )
+        _blit_bgra_sprite(canvas, track_bg, track_x0, track_y0)
+
+        fill_h = max(4, min(track_h, round((track_h * clamp_unit(volume)) / 2.0) * 2))
+        fill_bgr = (128, 218, 255) if volume < 0.72 else (130, 224, 255)
+        fill_bar = self._get_pill_bgra(
+            track_w, fill_h, fill_bgr=fill_bgr, alpha_u8=240, border_rgba=None, radius=4
+        )
+        _blit_bgra_sprite(canvas, fill_bar, track_x0, track_y1 - fill_h)
+
+        # Glowing indicator dot at current volume level
+        knob_y = track_y1 - fill_h
+        cv2.circle(canvas, (track_x0 + track_w // 2, knob_y), 5, (255, 232, 152), -1, cv2.LINE_AA)
+
+    def _draw_side_guides(
+        self,
+        canvas: np.ndarray,
+        *,
+        key_name: str,
+        play_mode: str,
+        state: StabilizedGestureState,
+        practice: PracticeSnapshot | None,
+        diatonic_lock: bool,
+        accidental_shift_enabled: bool,
+        left_drawer_open: bool,
+        hitboxes: list[HitBox],
+        mouse_xy: tuple[int, int],
+    ) -> None:
+        """Render sleek, non-blocking edge-docked `LEFT HAND` & `RIGHT HAND` golden icon cards."""
+        h, w = canvas.shape[:2]
+        if w < 640 or h < 480:
+            return
+
+        is_theremin = play_mode == "Theremin"
+        card_w = 128
+
+        if is_theremin:
+            # Theremin Mode Auto-Adaptation: compact left card + right card strictly left of pitch rail
+            if not left_drawer_open:
+                lx, ly, lh = 16, 124, 154
+                l_bg = self._get_pill_bgra(
+                    card_w,
+                    lh,
+                    fill_bgr=(14, 16, 24),
+                    alpha_u8=184,
+                    border_rgba=(245, 206, 122, 130),
+                    radius=14,
+                )
+                _blit_bgra_sprite(canvas, l_bg, lx, ly)
+                self.last_layout_boxes["left_guide"] = (lx, ly, lx + card_w, ly + lh)
+
+                lh_sp = self._get_text_sprite("LEFT HAND", "tiny", (255, 224, 138, 240), shadow=False)
+                _blit_bgra_sprite(canvas, lh_sp, lx + (card_w - lh_sp.shape[1]) // 2, ly + 8)
+                for r_idx, (lbl, icon_k) in enumerate((("Loud", "open"), ("Mute", "fist"))):
+                    ry = ly + 30 + r_idx * 44
+                    lbl_sp = self._get_text_sprite(lbl, "pill", (236, 240, 248, 235), shadow=False)
+                    _blit_bgra_sprite(canvas, lbl_sp, lx + 12, ry + 8)
+                    _blit_bgra_sprite(canvas, self._hand_icons[(icon_k, False, "gold")], lx + card_w - 40, ry + 3)
+                sub_sp = self._get_text_sprite("Height = Swell", "tiny", (188, 198, 218, 215), shadow=False)
+                _blit_bgra_sprite(canvas, sub_sp, lx + (card_w - sub_sp.shape[1]) // 2, ly + lh - 22)
+
+            rx, ry, rh = w - 18 - 74 - 12 - card_w, 132, 148
+            if rx > 200:
+                r_bg = self._get_pill_bgra(
+                    card_w,
+                    rh,
+                    fill_bgr=(14, 16, 24),
+                    alpha_u8=184,
+                    border_rgba=(236, 145, 230, 135),
+                    radius=14,
+                )
+                _blit_bgra_sprite(canvas, r_bg, rx, ry)
+                self.last_layout_boxes["right_guide"] = (rx, ry, rx + card_w, ry + rh)
+
+                rh_sp = self._get_text_sprite("RIGHT HAND", "tiny", (245, 165, 238, 240), shadow=False)
+                _blit_bgra_sprite(canvas, rh_sp, rx + (card_w - rh_sp.shape[1]) // 2, ry + 8)
+                for idx, line in enumerate(("Height: Pitch", "Tilt: Vibrato", "k: Snap/Glide", "t: Back to Chords")):
+                    sp = self._get_text_sprite(line, "tiny", (226, 232, 244, 225), shadow=False)
+                    _blit_bgra_sprite(canvas, sp, rx + 12, ry + 34 + idx * 25)
+            return
+
+        # --- CHORD MODE: LEFT HAND CARD (Far Left Edge, dynamic key-aware note names VII -> I) ---
+        if not left_drawer_open:
+            lx = 16
+            ly = 114
+            row_h = 44
+            footer_h = 84 if accidental_shift_enabled else 68
+            lh = min(h - 134 - ly, 28 + 7 * row_h + footer_h)
+            l_bg = self._get_pill_bgra(
+                card_w,
+                lh,
+                fill_bgr=(14, 16, 24),
+                alpha_u8=184,
+                border_rgba=(245, 206, 122, 125),
+                radius=14,
+            )
+            _blit_bgra_sprite(canvas, l_bg, lx, ly)
+            self.last_layout_boxes["left_guide"] = (lx, ly, lx + card_w, ly + lh)
+
+            head_sp = self._get_text_sprite(
+                "LEFT HAND", "tiny", (255, 224, 138, 240), shadow=False
+            )
+            _blit_bgra_sprite(canvas, head_sp, lx + (card_w - head_sp.shape[1]) // 2, ly + 8)
+
+            key_idx = parse_key_index(key_name)
+            key_labels = diatonic_scale_chord_labels(key_idx, diatonic_lock=diatonic_lock)
+            target_deg: ScaleDegree | None = (
+                practice.current_step.roman if practice is not None else None
+            )
+            target_matched = practice is not None and practice.is_matching
+
+            ordered_degrees: tuple[ScaleDegree, ...] = (
+                "VII",
+                "VI",
+                "V",
+                "IV",
+                "III",
+                "II",
+                "I",
+            )
+            for idx, deg in enumerate(ordered_degrees):
+                ry = ly + 26 + idx * row_h
+                is_active = state.degree == deg
+                is_target = target_deg == deg
+
+                if is_target and target_matched:
+                    hl = self._get_pill_bgra(
+                        card_w - 14,
+                        row_h - 4,
+                        fill_bgr=(34, 88, 52),
+                        alpha_u8=224,
+                        border_rgba=(100, 248, 168, 245),
+                        radius=9,
+                    )
+                    _blit_bgra_sprite(canvas, hl, lx + 7, ry + 2)
+                    icon_tone = "emerald"
+                    txt_col = (190, 255, 218, 255)
+                elif is_active:
+                    hl = self._get_pill_bgra(
+                        card_w - 14,
+                        row_h - 4,
+                        fill_bgr=(36, 42, 56),
+                        alpha_u8=210,
+                        border_rgba=(255, 216, 124, 235),
+                        radius=9,
+                    )
+                    _blit_bgra_sprite(canvas, hl, lx + 7, ry + 2)
+                    icon_tone = "bright"
+                    txt_col = (255, 234, 152, 255)
+                elif is_target:
+                    hl = self._get_pill_bgra(
+                        card_w - 14,
+                        row_h - 4,
+                        fill_bgr=(20, 44, 32),
+                        alpha_u8=186,
+                        border_rgba=(95, 235, 160, 200),
+                        radius=9,
+                    )
+                    _blit_bgra_sprite(canvas, hl, lx + 7, ry + 2)
+                    icon_tone = "emerald"
+                    txt_col = (176, 246, 205, 250)
+                else:
+                    icon_tone = "gold"
+                    txt_col = (238, 242, 250, 235)
+
+                chord_sp = self._get_text_sprite(
+                    key_labels[deg], "pill", txt_col, shadow=False
+                )
+                rom_sp = self._get_text_sprite(
+                    deg, "tiny", (166, 174, 194, 195), shadow=False
+                )
+                _blit_bgra_sprite(canvas, chord_sp, lx + 14, ry + 7)
+                _blit_bgra_sprite(canvas, rom_sp, lx + 14, ry + 25)
+                _blit_bgra_sprite(
+                    canvas,
+                    self._hand_icons[(deg, False, icon_tone)],
+                    lx + card_w - 40,
+                    ry + (row_h - 30) // 2,
+                )
+
+            # Footer: In-Key badge OR ↖ Minor  ↗ Major + optional ↑♯ ↓♭ + compact Tutorial button
+            fy = ly + 26 + 7 * row_h + 4
+            if diatonic_lock:
+                mode_sp = self._get_text_sprite(
+                    "In-Key Lock", "tiny", (180, 236, 200, 225), shadow=False
+                )
+            else:
+                mode_sp = self._get_text_sprite(
+                    "\u2196 Min  \u2197 Maj", "symbol_sm", (222, 228, 242, 230), shadow=False
+                )
+            _blit_bgra_sprite(canvas, mode_sp, lx + (card_w - mode_sp.shape[1]) // 2, fy)
+            fy += 17
+            if accidental_shift_enabled:
+                sh_sp = self._get_text_sprite(
+                    "\u2191\u266f   \u2193\u266d", "symbol_sm", (255, 226, 142, 235), shadow=False
+                )
+                _blit_bgra_sprite(canvas, sh_sp, lx + (card_w - sh_sp.shape[1]) // 2, fy)
+                fy += 17
+
+            btn_w = card_w - 18
+            tut_x = lx + 9
+            tut_y = min(ly + lh - 30, fy + 3)
+            self._draw_pill_button(
+                canvas,
+                x=tut_x,
+                y=tut_y,
+                label="Tutorial \u2192",
+                action_id="start_tutorial",
+                hitboxes=hitboxes,
+                mouse_xy=mouse_xy,
+                active_gold=True,
+                pad_x=max(6, (btn_w - 72) // 2),
+                height=24,
+            )
+
+        # --- CHORD MODE: RIGHT HAND CARD (Far Right Edge, strictly below preset bars!) ---
+        rx = w - 16 - card_w
+        ry = 124
+        r_row_h = 46
+        rh = 26 + 4 * r_row_h + 10 + 20 + 62  # 302 px -> y1 = 426, well above waveform!
+        r_bg = self._get_pill_bgra(
+            card_w,
+            rh,
+            fill_bgr=(14, 16, 24),
+            alpha_u8=184,
+            border_rgba=(236, 145, 230, 128),
+            radius=14,
+        )
+        _blit_bgra_sprite(canvas, r_bg, rx, ry)
+        self.last_layout_boxes["right_guide"] = (rx, ry, rx + card_w, ry + rh)
+
+        r_head = self._get_text_sprite(
+            "RIGHT HAND", "tiny", (245, 168, 238, 240), shadow=False
+        )
+        _blit_bgra_sprite(canvas, r_head, rx + (card_w - r_head.shape[1]) // 2, ry + 8)
+
+        right_specs: tuple[tuple[VoicingKind, str, str], ...] = (
+            ("Root", "Root", "I"),
+            ("1st Inv", "1st", "II"),
+            ("7th", "Maj 7", "III"),
+            ("Dom7/Dim7", "Dom 7", "IV"),
+        )
+        for idx, (v_kind, v_lbl, icon_k) in enumerate(right_specs):
+            row_y = ry + 26 + idx * r_row_h
+            is_act = state.right_present and state.voicing == v_kind
+            if is_act:
+                hl = self._get_pill_bgra(
+                    card_w - 14,
+                    r_row_h - 4,
+                    fill_bgr=(36, 40, 56),
+                    alpha_u8=212,
+                    border_rgba=(255, 216, 124, 235),
+                    radius=9,
+                )
+                _blit_bgra_sprite(canvas, hl, rx + 7, row_y + 2)
+                tone = "bright"
+                t_col = (255, 234, 152, 255)
+            else:
+                tone = "gold"
+                t_col = (234, 238, 248, 230)
+
+            lbl_sp = self._get_text_sprite(v_lbl, "pill", t_col, shadow=False)
+            _blit_bgra_sprite(
+                canvas, lbl_sp, rx + 14, row_y + (r_row_h - lbl_sp.shape[0]) // 2
+            )
+            _blit_bgra_sprite(
+                canvas,
+                self._hand_icons[(icon_k, True, tone)],
+                rx + card_w - 40,
+                row_y + (r_row_h - 30) // 2,
+            )
+
+        # Divider + OCTAVE sub-section (`Low` thumb out vs `High` thumb tucked side-by-side)
+        div_y = ry + 26 + 4 * r_row_h + 4
+        cv2.line(canvas, (rx + 14, div_y), (rx + card_w - 14, div_y), (80, 86, 108), 1)
+        oct_head = self._get_text_sprite("OCTAVE", "tiny", (190, 198, 218, 220), shadow=False)
+        _blit_bgra_sprite(
+            canvas, oct_head, rx + (card_w - oct_head.shape[1]) // 2, div_y + 7
+        )
+
+        tile_w = (card_w - 22) // 2
+        tile_h = 52
+        tile_y = div_y + 24
+        for t_idx, (o_lbl, o_icon, is_low) in enumerate(
+            (("Low", "low", True), ("High", "high", False))
+        ):
+            tx = rx + 8 + t_idx * (tile_w + 6)
+            o_act = state.right_present and ((state.octave_shift < 0) == is_low)
+            t_bg = self._get_pill_bgra(
+                tile_w,
+                tile_h,
+                fill_bgr=(36, 40, 56) if o_act else (20, 22, 32),
+                alpha_u8=210 if o_act else 150,
+                border_rgba=(255, 216, 124, 230) if o_act else (74, 80, 98, 130),
+                radius=8,
+            )
+            _blit_bgra_sprite(canvas, t_bg, tx, tile_y)
+            _blit_bgra_sprite(
+                canvas,
+                self._hand_icons[(o_icon, True, "bright" if o_act else "gold")],
+                tx + (tile_w - 30) // 2,
+                tile_y + 4,
+            )
+            ol_sp = self._get_text_sprite(
+                o_lbl,
+                "tiny",
+                (255, 232, 150, 255) if o_act else (210, 216, 230, 220),
+                shadow=False,
+            )
+            _blit_bgra_sprite(
+                canvas, ol_sp, tx + (tile_w - ol_sp.shape[1]) // 2, tile_y + tile_h - 17
+            )
 
     def _draw_compact_inspector(
         self,

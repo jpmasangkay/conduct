@@ -54,15 +54,17 @@ MIN_RECORDED_HOLD_S: float = 0.28
 PracticeMode = Literal["Wait-for-Me", "Tempo"]
 TEMPO_SPEED_OPTIONS: tuple[float, ...] = (0.50, 0.75, 1.00, 1.25)
 
-GrooveKind = Literal["off", "pop_strum", "ballad_arp", "classic_arp"]
+GrooveKind = Literal["sustain", "synth_pulse", "pop_strum", "ballad_arp", "classic_arp"]
 GROOVE_ORDER: tuple[GrooveKind, ...] = (
-    "off",
+    "sustain",
+    "synth_pulse",
     "pop_strum",
     "ballad_arp",
     "classic_arp",
 )
 GROOVE_LABELS: dict[GrooveKind, str] = {
-    "off": "Off",
+    "sustain": "Sustain",
+    "synth_pulse": "Synth Pulse",
     "pop_strum": "Pop Strum",
     "ballad_arp": "Ballad Arp",
     "classic_arp": "Classic Arp",
@@ -77,8 +79,17 @@ def default_groove_for_bpm(bpm: int) -> GrooveKind:
     return "ballad_arp" if bpm <= 78 else "pop_strum"
 
 
+def default_groove_for_preset(preset_index: int) -> GrooveKind:
+    """Smart preset groove default: `Sustain` on synths/strings/horns, `Pop Strum` on guitar, `Ballad Arp` on EP."""
+    if preset_index == 2:  # Clean Guitar
+        return "pop_strum"
+    if preset_index == 1:  # Electric Piano
+        return "ballad_arp"
+    return "sustain"
+
+
 def cycle_groove_kind(current: GrooveKind) -> GrooveKind:
-    """Cycle cleanly through `Off -> Pop Strum -> Ballad Arp -> Classic Arp`."""
+    """Cycle cleanly through `Sustain -> Synth Pulse -> Pop Strum -> Ballad Arp -> Classic Arp`."""
     try:
         idx = GROOVE_ORDER.index(current)
     except ValueError:
@@ -282,8 +293,10 @@ def parse_song_dict(
         song_groove: GrooveKind = default_groove_for_bpm(bpm_int)
     else:
         g_clean = str(groove_raw).strip().lower()
-        if g_clean == "off":
-            song_groove = "off"
+        if g_clean in ("off", "sustain"):
+            song_groove = "sustain"
+        elif g_clean == "synth_pulse":
+            song_groove = "synth_pulse"
         elif g_clean == "pop_strum":
             song_groove = "pop_strum"
         elif g_clean == "ballad_arp":
@@ -971,7 +984,7 @@ class ChordRecorder:
 
         saved_groove: GrooveKind = (
             groove
-            if (groove is not None and groove != "off")
+            if (groove is not None and groove != "sustain")
             else default_groove_for_bpm(bpm)
         )
         payload: dict[str, object] = {
@@ -1006,6 +1019,9 @@ _POP_STRUM_SLOTS: tuple[tuple[int, bool] | None, ...] = (
     (62, True),   # 7: 4& Up
 )
 
+# Accented 8-eighth-note rhythmic synth pulse contour (works on every preset including VaSynth)
+_SYNTH_PULSE_VELS: tuple[int, ...] = (88, 66, 82, 64, 86, 66, 80, 62)
+
 # Public-domain Pachelbel Canon in D (ca. 1680) lyrical companion motif (in Key of D = 2):
 _CANON_IN_D_MOTIF_IN_D: tuple[tuple[int, int], ...] = (
     (78, 74),  # 0: D     -> F#5, D5
@@ -1021,11 +1037,11 @@ MAX_GROOVE_CATCHUP_SLOTS: int = 2
 
 
 class GrooveEngine:
-    """Universal 60 Hz musical accompaniment scheduler across Free Play and Song Practice."""
+    """Universal 60 Hz 5-mode accompaniment scheduler (`Sustain`, `Synth Pulse`, `Pop Strum`, `Ballad Arp`, `Classic Arp`)."""
 
     def __init__(self) -> None:
         self._active_notes: tuple[int, ...] = ()
-        self._active_mode: GrooveKind = "off"
+        self._active_mode: GrooveKind = "sustain"
         self._block_chord_sounding: bool = False
         self._anchor_s: float = 0.0
         self._last_slot_count: int = -1
@@ -1048,7 +1064,7 @@ class GrooveEngine:
         canon_motif_step: int | None = None,
         key_index: int = 2,
     ) -> None:
-        """Advance strumming or arpeggio accompaniment strictly while `midi_notes` is held."""
+        """Advance infinite sustain or hold-looping groove strictly while `midi_notes` is active."""
         assert math.isfinite(now_s)
         eff_bpm = max(30, min(260, bpm))
 
@@ -1061,9 +1077,9 @@ class GrooveEngine:
                 osc_bridge.send_chord(())
             return
 
-        if mode == "off":
+        if mode == "sustain":
             self._active_notes = midi_notes
-            self._active_mode = "off"
+            self._active_mode = "sustain"
             self._block_chord_sounding = True
             self._last_slot_count = -1
             if osc_bridge is not None:
@@ -1072,6 +1088,39 @@ class GrooveEngine:
 
         slot_dur_s = 30.0 / float(eff_bpm)
         assert slot_dur_s > 0.0
+
+        if mode == "synth_pulse":
+            gate_ms = max(90, min(1400, round(slot_dur_s * 740.0)))
+
+            def _fire_pulse(slot_number: int) -> None:
+                if osc_bridge is None:
+                    return
+                vel = _SYNTH_PULSE_VELS[slot_number % len(_SYNTH_PULSE_VELS)]
+                for n_idx, note in enumerate(midi_notes):
+                    n_vel = max(36, min(127, vel - (n_idx * 2)))
+                    osc_bridge.send_arp_note(note, n_vel, gate_ms, companion=False)
+
+            if midi_notes != self._active_notes or self._active_mode != "synth_pulse":
+                if self._block_chord_sounding and osc_bridge is not None:
+                    osc_bridge.send_chord(())
+                    self._block_chord_sounding = False
+                self._active_notes = midi_notes
+                self._active_mode = "synth_pulse"
+                self._anchor_s = now_s
+                self._last_slot_count = 0
+                _fire_pulse(0)
+                return
+
+            elapsed = max(0.0, now_s - self._anchor_s)
+            slot_count = int(elapsed / slot_dur_s)
+            if slot_count - self._last_slot_count > MAX_GROOVE_CATCHUP_SLOTS:
+                self._last_slot_count = slot_count - 1
+            for _ in range(MAX_GROOVE_CATCHUP_SLOTS):
+                if self._last_slot_count >= slot_count:
+                    break
+                self._last_slot_count += 1
+                _fire_pulse(self._last_slot_count)
+            return
 
         if mode == "pop_strum":
             if midi_notes != self._active_notes or self._active_mode != "pop_strum":

@@ -2,6 +2,7 @@ mod engine;
 mod filter;
 mod midi;
 mod osc;
+mod va_synth;
 
 use std::f32::consts::PI;
 use std::io::{self, Write};
@@ -753,7 +754,12 @@ fn spawn_soundfont_loader_thread(
                     Ok(path) => match load_custom_soundfont(&path) {
                         Ok(sf) => {
                             let sr = shared_sample_rate.load(Ordering::Acquire);
-                            match build_prepared_soundfont(&sf, sr) {
+                            let is_custom = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|name| !name.eq_ignore_ascii_case("generaluser-gs.sf2"))
+                                .unwrap_or(true);
+                            match build_prepared_soundfont(&sf, sr, is_custom) {
                                 Ok(prepared) => {
                                     if let Ok(mut guard) = shared_soundfont.lock() {
                                         *guard = Arc::clone(&sf);

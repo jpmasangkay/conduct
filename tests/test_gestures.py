@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from vision.gestures import (  # noqa: E402
+    DEFAULT_DYNAMIC_VOLUME_FLOOR,
     GestureStabilizer,
     Point2D,
     assign_mirrored_hands,
@@ -20,6 +21,7 @@ from vision.gestures import (  # noqa: E402
     classify_right_hand,
     cover_crop_bgr,
     detect_extended_fingers,
+    map_dynamic_volume_curve,
 )
 
 ASPECT = 16.0 / 9.0
@@ -465,6 +467,266 @@ class GestureClassifierTests(unittest.TestCase):
         src = np.zeros((480, 640, 3), dtype=np.uint8)
         cropped = cover_crop_bgr(src, 1280, 720)
         self.assertEqual(cropped.shape, (720, 1280, 3))
+
+    def test_exhaustive_56_pair_left_hand_transition_matrix_zero_stray_chords(self) -> None:
+        """Every ordered pair (A -> B) across Mute + I..VII (56 pairs x 2 stagger orders = 112 paths) emits zero stray chords."""
+        canonical_shapes: tuple[tuple[str | None, dict[str, float]], ...] = (
+            (None, dict(thumb_curl=1.0, index_curl=1.0, middle_curl=1.0, ring_curl=1.0, pinky_curl=1.0)),
+            ("I", dict(thumb_curl=1.0, index_curl=0.0, middle_curl=1.0, ring_curl=1.0, pinky_curl=1.0)),
+            ("II", dict(thumb_curl=1.0, index_curl=0.0, middle_curl=0.0, ring_curl=1.0, pinky_curl=1.0)),
+            ("III", dict(thumb_curl=1.0, index_curl=0.0, middle_curl=0.0, ring_curl=0.0, pinky_curl=1.0)),
+            ("IV", dict(thumb_curl=1.0, index_curl=0.0, middle_curl=0.0, ring_curl=0.0, pinky_curl=0.0)),
+            ("V", dict(thumb_curl=0.0, index_curl=0.0, middle_curl=0.0, ring_curl=0.0, pinky_curl=0.0)),
+            ("VI", dict(thumb_curl=1.0, index_curl=0.0, middle_curl=1.0, ring_curl=1.0, pinky_curl=0.0)),
+            ("VII", dict(thumb_curl=0.0, index_curl=0.0, middle_curl=1.0, ring_curl=1.0, pinky_curl=0.0)),
+        )
+        finger_orders = (
+            ("pinky_curl", "ring_curl", "middle_curl", "index_curl", "thumb_curl"),
+            ("thumb_curl", "index_curl", "middle_curl", "ring_curl", "pinky_curl"),
+        )
+        pairs_checked = 0
+        for deg_a, curl_a in canonical_shapes:
+            for deg_b, curl_b in canonical_shapes:
+                if deg_a == deg_b:
+                    continue
+                pairs_checked += 1
+                changing = [k for k in curl_a if curl_a[k] != curl_b[k]]
+                for order_idx, f_order in enumerate(finger_orders):
+                    ordered_change = [k for k in f_order if k in changing]
+                    stab = GestureStabilizer(aspect_ratio=ASPECT)
+                    history: list[str | None] = []
+
+                    def _step(curls: dict[str, float], t_ms: float) -> None:
+                        lms = build_curling_hand(**curls)
+                        rd = classify_left_hand(
+                            lms,
+                            aspect_ratio=ASPECT,
+                            prev_fingers=stab.prev_left_fingers,
+                        )
+                        st = stab.update(rd, None, now_ms=t_ms, left_hand_only=True)
+                        if not history or history[-1] != st.degree:
+                            history.append(st.degree)
+
+                    # 1. Establish starting state A over 0..160 ms
+                    t = 0.0
+                    for _ in range(9):
+                        _step(curl_a, t)
+                        t += 20.0
+                    self.assertEqual(
+                        history[-1],
+                        deg_a,
+                        f"Failed to settle start state {deg_a}",
+                    )
+                    # Record transitions starting from settled A
+                    trans_seq: list[str | None] = [history[-1]]
+
+                    # 2. Staggered continuous multi-finger curl A -> B over 10 frames (200 ms)
+                    n_move = 10
+                    n_ch = max(1, len(ordered_change))
+                    for step_i in range(1, n_move + 1):
+                        u = step_i / float(n_move)
+                        cur = dict(curl_a)
+                        for rank, fk in enumerate(ordered_change):
+                            # Stagger each changing finger's start offset across the transition
+                            start_u = 0.42 * (rank / max(1, n_ch - 1)) if n_ch > 1 else 0.0
+                            span_u = max(0.35, 1.0 - start_u)
+                            local_u = max(0.0, min(1.0, (u - start_u) / span_u))
+                            cur[fk] = curl_a[fk] + local_u * (curl_b[fk] - curl_a[fk])
+                        _step(cur, t)
+                        if trans_seq[-1] != history[-1]:
+                            trans_seq.append(history[-1])
+                        t += 20.0
+
+                    # 3. Settle on target state B for 240 ms (12 frames)
+                    for _ in range(12):
+                        _step(curl_b, t)
+                        if trans_seq[-1] != history[-1]:
+                            trans_seq.append(history[-1])
+                        t += 20.0
+
+                    self.assertEqual(
+                        trans_seq,
+                        [deg_a, deg_b],
+                        f"Stray intermediate chord on {deg_a} -> {deg_b} "
+                        f"(order {order_idx}): got {trans_seq}",
+                    )
+        self.assertEqual(pairs_checked, 56)
+
+    def test_non_canonical_shapes_hold_committed_state_and_never_mute(self) -> None:
+        stab = GestureStabilizer(aspect_ratio=ASPECT)
+        iv_lms = build_synthetic_hand(
+            index=True, middle=True, ring=True, pinky=True, tilt_deg=10.0
+        )
+        for t in (0.0, 40.0, 80.0, 120.0):
+            st = stab.update(
+                classify_left_hand(iv_lms, aspect_ratio=ASPECT),
+                None,
+                now_ms=t,
+                left_hand_only=True,
+            )
+        self.assertEqual(st.degree, "IV")
+
+        # Non-canonical transitional shapes MUST report is_transition=True and strictly hold IV!
+        non_canonical = (
+            dict(index=True, ring=True, pinky=True),
+            dict(index=True, middle=True, pinky=True),
+            dict(middle=True, ring=True),
+            dict(pinky=True),
+            dict(thumb=True),
+            dict(middle=True, ring=True, pinky=True),
+            dict(thumb=True, pinky=True),
+        )
+        t_cur = 150.0
+        for flags in non_canonical:
+            lms = build_synthetic_hand(tilt_deg=10.0, **flags)
+            rd = classify_left_hand(lms, aspect_ratio=ASPECT)
+            self.assertTrue(rd.is_transition, f"Expected TRANSITION for {flags}")
+            self.assertIsNone(rd.degree)
+            for _ in range(8):
+                st = stab.update(rd, None, now_ms=t_cur, left_hand_only=True)
+                self.assertEqual(
+                    st.degree,
+                    "IV",
+                    f"Non-canonical {flags} should hold IV, got {st.degree}",
+                )
+                t_cur += 25.0
+
+    def test_right_hand_staggered_voicing_and_octave_transitions_plus_coalescing(self) -> None:
+        # 1. Staggered Right-Hand Dom7/Dim7 (-8ve) -> Root (0) emits zero stray intermediate voicings
+        stab = GestureStabilizer(aspect_ratio=ASPECT)
+        left_i = classify_left_hand(
+            build_synthetic_hand(index=True, tilt_deg=10.0), aspect_ratio=ASPECT
+        )
+        seen_r: list[tuple[str, int]] = []
+
+        def _feed_r(curls: dict[str, float], t_ms: float) -> None:
+            r_lms = build_curling_hand(center_x=0.72, thumb_side=-1.0, **curls)
+            rr = classify_right_hand(
+                r_lms, aspect_ratio=ASPECT, prev_fingers=stab.prev_right_fingers
+            )
+            st = stab.update(left_i, rr, now_ms=t_ms, left_hand_only=False)
+            pair = (st.voicing, st.octave_shift)
+            if not seen_r or seen_r[-1] != pair:
+                seen_r.append(pair)
+
+        start_r = dict(thumb_curl=0.0, index_curl=0.0, middle_curl=0.0, ring_curl=0.0, pinky_curl=0.0)
+        end_r = dict(thumb_curl=1.0, index_curl=0.0, middle_curl=1.0, ring_curl=1.0, pinky_curl=1.0)
+        t = 0.0
+        for _ in range(8):
+            _feed_r(start_r, t)
+            t += 20.0
+        self.assertEqual(seen_r, [("Dom7/Dim7", -1)])
+
+        for step_i in range(1, 10):
+            u = step_i / 9.0
+            cur = dict(
+                index_curl=0.0,
+                pinky_curl=min(1.0, u * 1.8),
+                ring_curl=min(1.0, max(0.0, (u - 0.18) * 1.8)),
+                middle_curl=min(1.0, max(0.0, (u - 0.36) * 1.8)),
+                thumb_curl=min(1.0, max(0.0, (u - 0.50) * 2.0)),
+            )
+            _feed_r(cur, t)
+            t += 20.0
+        for _ in range(10):
+            _feed_r(end_r, t)
+            t += 20.0
+        self.assertEqual(seen_r, [("Dom7/Dim7", -1), ("Root", 0)])
+
+        # 2. Two-hand coalescing (45 ms): Left (I -> V) and Right (Root -> 7th) 30 ms apart commit together!
+        c_stab = GestureStabilizer(aspect_ratio=ASPECT)
+        l_i = build_synthetic_hand(index=True, tilt_deg=10.0)
+        l_v = build_synthetic_hand(thumb=True, index=True, middle=True, ring=True, pinky=True, tilt_deg=10.0)
+        r_root = build_synthetic_hand(center_x=0.72, index=True, thumb_side=-1.0)
+        r_7th = build_synthetic_hand(center_x=0.72, index=True, middle=True, ring=True, thumb_side=-1.0)
+        for tm in (0.0, 50.0, 100.0):
+            st = c_stab.update(
+                classify_left_hand(l_i, aspect_ratio=ASPECT),
+                classify_right_hand(r_root, aspect_ratio=ASPECT),
+                now_ms=tm,
+            )
+        self.assertEqual((st.degree, st.voicing), ("I", "Root"))
+
+        # Left arrives at 140 ms (dwell 145 -> ready 285 ms), Right arrives at 170 ms (dwell 125 -> ready 295 ms)
+        states_seen: list[tuple[str | None, str]] = [(st.degree, st.voicing)]
+        for tm in range(140, 340, 15):
+            r_src = r_root if tm < 170 else r_7th
+            st = c_stab.update(
+                classify_left_hand(l_v, aspect_ratio=ASPECT),
+                classify_right_hand(r_src, aspect_ratio=ASPECT),
+                now_ms=float(tm),
+            )
+            pair = (st.degree, st.voicing)
+            if states_seen[-1] != pair:
+                states_seen.append(pair)
+        self.assertEqual(states_seen, [("I", "Root"), ("V", "7th")])
+
+    def test_left_hand_accidental_shift_and_expressive_volume_curve(self) -> None:
+        # Expressive perceptual volume swell curve (`0.08..=1.00`)
+        self.assertAlmostEqual(map_dynamic_volume_curve(0.0), DEFAULT_DYNAMIC_VOLUME_FLOOR)
+        self.assertAlmostEqual(map_dynamic_volume_curve(1.0), 1.0)
+        mid = map_dynamic_volume_curve(0.5)
+        self.assertGreater(mid, 0.35)
+        self.assertLess(mid, 0.50)
+
+        # Left-hand Accidental Shift hysteresis (Off vs ±1)
+        stab = GestureStabilizer(aspect_ratio=ASPECT, ema_alpha=1.0)
+        high_iv = classify_left_hand(
+            build_synthetic_hand(
+                wrist_y=0.25, index=True, middle=True, ring=True, pinky=True, tilt_deg=10.0
+            ),
+            aspect_ratio=ASPECT,
+        )
+        # Shift OFF -> always 0 even high up
+        for tm in (0.0, 60.0, 120.0):
+            s_off = stab.update(
+                high_iv, None, now_ms=tm, left_hand_only=True, accidental_shift_enabled=False
+            )
+        self.assertEqual(s_off.accidental_shift, 0)
+
+        # Shift ON -> high hand enters +1 (♯)
+        s_sharp = stab.update(
+            high_iv, None, now_ms=160.0, left_hand_only=True, accidental_shift_enabled=True
+        )
+        self.assertEqual(s_sharp.accidental_shift, +1)
+
+        # Inside hysteresis dead-band (palm Y ~0.31, between 0.28 enter & 0.34 exit) -> holds +1!
+        dead_sharp = classify_left_hand(
+            build_synthetic_hand(
+                wrist_y=0.41, index=True, middle=True, ring=True, pinky=True, tilt_deg=10.0
+            ),
+            aspect_ratio=ASPECT,
+        )
+        s_hold = stab.update(
+            dead_sharp, None, now_ms=200.0, left_hand_only=True, accidental_shift_enabled=True
+        )
+        self.assertEqual(s_hold.accidental_shift, +1)
+
+        # Center neutral zone (held across 5 realistic frames for palm-Y EMA to glide back) -> returns cleanly to 0
+        mid_iv = classify_left_hand(
+            build_synthetic_hand(
+                wrist_y=0.62, index=True, middle=True, ring=True, pinky=True, tilt_deg=10.0
+            ),
+            aspect_ratio=ASPECT,
+        )
+        for tm in (240.0, 265.0, 290.0, 315.0, 340.0):
+            s_mid = stab.update(
+                mid_iv, None, now_ms=tm, left_hand_only=True, accidental_shift_enabled=True
+            )
+        self.assertEqual(s_mid.accidental_shift, 0)
+
+        # Low zone (palm Y > 0.72, held across 6 frames) -> enters -1 (♭)
+        low_iv = classify_left_hand(
+            build_synthetic_hand(
+                wrist_y=0.88, index=True, middle=True, ring=True, pinky=True, tilt_deg=10.0
+            ),
+            aspect_ratio=ASPECT,
+        )
+        for tm in (370.0, 395.0, 420.0, 445.0, 470.0, 495.0):
+            s_flat = stab.update(
+                low_iv, None, now_ms=tm, left_hand_only=True, accidental_shift_enabled=True
+            )
+        self.assertEqual(s_flat.accidental_shift, -1)
 
 
 if __name__ == "__main__":

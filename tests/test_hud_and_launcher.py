@@ -27,7 +27,28 @@ from vision.hud import (  # noqa: E402
     HudUiState,
     decode_vis_wave_datagram,
 )
+from vision.looper import LooperSnapshot  # noqa: E402
 from vision.songbook import PracticeSession, discover_songs  # noqa: E402
+
+
+def _rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _assert_no_layout_overlap(
+    test_case: unittest.TestCase,
+    boxes: dict[str, tuple[int, int, int, int]],
+    context: str,
+) -> None:
+    items = list(boxes.items())
+    for i in range(len(items)):
+        k1, r1 = items[i]
+        for j in range(i + 1, len(items)):
+            k2, r2 = items[j]
+            test_case.assertFalse(
+                _rects_overlap(r1, r2),
+                f"HUD layout overlap in {context}: {k1}={r1} overlaps {k2}={r2}",
+            )
 
 
 class HudAndLauncherTests(unittest.TestCase):
@@ -76,7 +97,15 @@ class HudAndLauncherTests(unittest.TestCase):
         )
         wave = np.sin(np.linspace(0.0, 12.0, num=128, dtype=np.float32)) * 0.55
 
-        # Warm cache on frame 1
+        # Warm cache on frame 1 (Chord Mode + edge-docked side guides + Loop Playing + Vol: Hand Y)
+        loop_snap = LooperSnapshot(
+            phase="playing",
+            event_count=4,
+            duration_s=4.0,
+            progress=0.35,
+            active_midi_notes=voiced.midi_notes,
+            active_symbol=voiced.chord_symbol,
+        )
         canvas = np.full((720, 1280, 3), 48, dtype=np.uint8)
         hitboxes = hud.render_frame(
             canvas,
@@ -87,14 +116,20 @@ class HudAndLauncherTests(unittest.TestCase):
             preset_index=0,
             left_hand_only=False,
             diatonic_lock=True,
-            vol_dynamic=False,
+            accidental_shift_enabled=True,
+            vol_dynamic=True,
             flt_dynamic=True,
-            groove_label="Groove: Pop Strum",
+            looper_snap=loop_snap,
+            groove_label="Groove: Synth Pulse",
             groove_active=True,
-            free_play_bpm=82,
+            free_play_bpm=92,
             ui=ui,
             now_s=1.0,
         )
+        _assert_no_layout_overlap(self, hud.last_layout_boxes, "Chord + Vol Hand Y + Guides")
+        self.assertIn("left_guide", hud.last_layout_boxes)
+        self.assertIn("right_guide", hud.last_layout_boxes)
+        self.assertIn("vol_meter", hud.last_layout_boxes)
 
         action_ids = {hb.action_id for hb in hitboxes}
         for expected_id in (
@@ -103,11 +138,14 @@ class HudAndLauncherTests(unittest.TestCase):
             "toggle_play_mode",
             "toggle_mode",
             "toggle_diatonic",
+            "toggle_shift",
             "vol_down",
             "toggle_vol",
             "vol_up",
             "toggle_flt",
             "toggle_songs",
+            "toggle_loop",
+            "clear_loop",
             "toggle_rec",
             "cycle_groove",
             "bpm_down",
@@ -117,17 +155,17 @@ class HudAndLauncherTests(unittest.TestCase):
             "toggle_local_audio",
             "toggle_guide",
             "start_tutorial",
-            "dismiss_guide",
             "preset_0",
             "preset_1",
             "preset_2",
             "preset_6",
         ):
             self.assertIn(expected_id, action_ids)
+        self.assertNotIn("dismiss_guide", action_ids)
 
-        # Verify Theremin mode HUD renders right-edge pitch rail + toggle_theremin_snap pill cleanly
+        # Verify Theremin mode HUD renders right-edge pitch rail + adapted side guides with ZERO overlap!
         t_state = compute_theremin_state(
-            key_index=parse_key_index("F"),
+            key_index=parse_key_index("D"),
             pitch_norm=0.58,
             expression=0.82,
             vibrato=0.15,
@@ -139,17 +177,22 @@ class HudAndLauncherTests(unittest.TestCase):
             t_canvas,
             hand_landmarks_by_side={"Left": left_lms, "Right": right_lms},
             state=state,
-            voiced=voiced,
+            voiced=build_voiced_chord(
+                key_index=parse_key_index("D"), degree="I", quality="Major", voicing="Root"
+            ),
             wave_samples=wave,
             preset_index=0,
             play_mode="Theremin",
             theremin_state=t_state,
-            ui=HudUiState(show_guide=False),
+            looper_snap=loop_snap,
+            ui=HudUiState(show_guide=True),
             now_s=2.0,
         )
         self.assertIn("toggle_theremin_snap", {hb.action_id for hb in t_hitboxes})
+        self.assertIn("theremin_rail", hud.last_layout_boxes)
+        _assert_no_layout_overlap(self, hud.last_layout_boxes, "Theremin + Guides + Rail")
 
-        # Verify Practice Strip + Songbook Drawer render cleanly
+        # Verify Practice Strip + Edge-Docked Side Guides + Vol: Hand Y coexist with ZERO overlap!
         songs = discover_songs()
         prac = PracticeSession(songs[0], now_s=1.0).update(state, now_s=1.1)
         p_canvas = np.full((720, 1280, 3), 32, dtype=np.uint8)
@@ -157,15 +200,22 @@ class HudAndLauncherTests(unittest.TestCase):
             p_canvas,
             hand_landmarks_by_side={},
             state=state,
-            voiced=voiced,
+            voiced=build_voiced_chord(
+                key_index=parse_key_index("F"), degree="VI", quality="Minor", voicing="Root"
+            ),
             wave_samples=wave,
             preset_index=2,
+            vol_dynamic=True,
             practice=prac,
             songs=songs,
-            ui=HudUiState(show_guide=False, show_songbook=False),
+            ui=HudUiState(show_guide=True, show_songbook=False),
             now_s=2.5,
         )
         self.assertIn("toggle_practice_mode", {hb.action_id for hb in p_hbs})
+        self.assertIn("practice_strip", hud.last_layout_boxes)
+        self.assertIn("left_guide", hud.last_layout_boxes)
+        _assert_no_layout_overlap(self, hud.last_layout_boxes, "Song Practice + Guides + Vol")
+
         d_hbs = hud.render_frame(
             p_canvas,
             hand_landmarks_by_side={},
@@ -175,11 +225,12 @@ class HudAndLauncherTests(unittest.TestCase):
             preset_index=2,
             practice=prac,
             songs=songs,
-            ui=HudUiState(show_guide=False, show_songbook=True),
+            ui=HudUiState(show_guide=True, show_songbook=True),
             now_s=2.6,
         )
         self.assertIn("select_song_0", {hb.action_id for hb in d_hbs})
         self.assertIn("import_chordpro", {hb.action_id for hb in d_hbs})
+        self.assertNotIn("left_guide", hud.last_layout_boxes)
 
         # Measure steady-state cached render time (guide closed, active chord + wave + 42 dots)
         ui.show_guide = False

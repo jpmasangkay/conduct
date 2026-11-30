@@ -118,6 +118,7 @@ class VoicedChord:
     chord_symbol: str
     subtitle: str
     upper_notes: tuple[int, ...] = ()
+    accidental_shift: int = 0
 
 
 def parse_key_index(key_name: str) -> int:
@@ -173,8 +174,42 @@ _SHARP_PC_NAMES: tuple[str, ...] = (
     "A#",
     "B",
 )
+_FLAT_PC_NAMES: tuple[str, ...] = (
+    "C",
+    "Db",
+    "D",
+    "Eb",
+    "E",
+    "F",
+    "Gb",
+    "G",
+    "Ab",
+    "A",
+    "Bb",
+    "B",
+)
 _FLAT_MAJOR_ROOTS: frozenset[int] = frozenset({3, 5, 8, 10})  # Eb, F, Ab, Bb
 _FLAT_MINOR_ROOTS: frozenset[int] = frozenset({0, 2, 3, 5, 7, 8, 10})  # Cm, Dm, Ebm, Fm, Gm, Abm, Bbm
+
+
+def diatonic_scale_chord_labels(
+    key_index: int, *, diatonic_lock: bool = True
+) -> dict[ScaleDegree, str]:
+    """Return dynamic key-aware chord/note labels for `I..VII` (e.g., Key A: `A, Bm, C#m, D, E, F#m, G#°`)."""
+    assert 0 <= key_index < 12
+    table = _FLAT_PC_NAMES if key_index in _FLAT_MAJOR_ROOTS else _SHARP_PC_NAMES
+    out: dict[ScaleDegree, str] = {}
+    for deg, st in DEGREE_SEMITONES.items():
+        name = table[(key_index + st) % 12]
+        if not diatonic_lock:
+            out[deg] = name
+        elif deg in ("I", "IV", "V"):
+            out[deg] = name
+        elif deg == "VII":
+            out[deg] = f"{name}\u00b0"
+        else:
+            out[deg] = f"{name}m"
+    return out
 
 
 def _format_chord_symbol(
@@ -183,13 +218,21 @@ def _format_chord_symbol(
     voicing: VoicingKind,
     *,
     slash_bass_pc: int | None = None,
+    accidental_shift: int = 0,
 ) -> str:
     pc = root_pc % 12
-    root_name = MUSICAL_KEYS[pc]
-    use_flats = (
-        pc in _FLAT_MAJOR_ROOTS if quality == "Major" else pc in _FLAT_MINOR_ROOTS
-    )
-    bass_table = MUSICAL_KEYS if use_flats else _SHARP_PC_NAMES
+    if accidental_shift > 0:
+        root_name = _SHARP_PC_NAMES[pc]
+        bass_table = _SHARP_PC_NAMES
+    elif accidental_shift < 0:
+        root_name = _FLAT_PC_NAMES[pc]
+        bass_table = _FLAT_PC_NAMES
+    else:
+        root_name = MUSICAL_KEYS[pc]
+        use_flats = (
+            pc in _FLAT_MAJOR_ROOTS if quality == "Major" else pc in _FLAT_MINOR_ROOTS
+        )
+        bass_table = _FLAT_PC_NAMES if use_flats else _SHARP_PC_NAMES
 
     if slash_bass_pc is not None:
         bass_pc = slash_bass_pc % 12
@@ -270,12 +313,15 @@ def build_voiced_chord(
     include_bass: bool = True,
     prev_upper_notes: Sequence[int] | None = None,
     slash_bass_pc: int | None = None,
+    accidental_shift: int = 0,
 ) -> VoicedChord:
     """Build smooth voice-led MIDI notes (`C3..B3` bass + `C4..C5` upper voices) across all 12 keys."""
     if not (0 <= key_index < len(MUSICAL_KEYS)):
         raise ValueError(f"key_index {key_index} out of bounds 0..11")
     if octave_shift not in (-1, 0):
         raise ValueError(f"octave_shift {octave_shift} must be 0 or -1")
+    if accidental_shift not in (-1, 0, 1):
+        raise ValueError(f"accidental_shift {accidental_shift} must be -1, 0, or +1")
 
     key_name = MUSICAL_KEYS[key_index]
     subtitle = format_voicing_subtitle(quality, voicing, octave_shift)
@@ -291,6 +337,7 @@ def build_voiced_chord(
             chord_symbol="Mute",
             subtitle="Muted",
             upper_notes=(),
+            accidental_shift=0,
         )
 
     if degree not in DEGREE_SEMITONES:
@@ -300,10 +347,13 @@ def build_voiced_chord(
     if intervals is None:
         raise ValueError(f"Unsupported (quality, voicing): {(quality, voicing)!r}")
 
-    root_pc = (key_index + DEGREE_SEMITONES[degree]) % 12
+    root_pc = (key_index + DEGREE_SEMITONES[degree] + accidental_shift) % 12
+    eff_slash_bass_pc = (
+        (slash_bass_pc + accidental_shift) % 12 if slash_bass_pc is not None else None
+    )
     oct_offset = octave_shift * 12
 
-    if voicing == "1st Inv" and slash_bass_pc is None:
+    if voicing == "1st Inv" and eff_slash_bass_pc is None:
         # Explicit Right-hand 1st Inversion: place 3rd in C3..B3 bass and 1st-inv triad above
         third_offset = 4 if quality == "Major" else 3
         bass_pc = (root_pc + third_offset) % 12
@@ -312,7 +362,9 @@ def build_voiced_chord(
             chord_root_midi + iv for iv in _EXPLICIT_FIRST_INV_INTERVALS[quality]
         )
     else:
-        bass_pc = (slash_bass_pc % 12) if slash_bass_pc is not None else root_pc
+        bass_pc = (
+            (eff_slash_bass_pc % 12) if eff_slash_bass_pc is not None else root_pc
+        )
         upper_tuple = _select_tight_upper_voicing(
             root_pc=root_pc,
             intervals=intervals,
@@ -338,10 +390,15 @@ def build_voiced_chord(
         octave_shift=octave_shift,
         midi_notes=dedup_sorted,
         chord_symbol=_format_chord_symbol(
-            root_pc, quality, voicing, slash_bass_pc=slash_bass_pc
+            root_pc,
+            quality,
+            voicing,
+            slash_bass_pc=eff_slash_bass_pc,
+            accidental_shift=accidental_shift,
         ),
         subtitle=subtitle,
         upper_notes=upper_tuple,
+        accidental_shift=accidental_shift,
     )
 
 

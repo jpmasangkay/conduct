@@ -130,11 +130,13 @@ QUICK START (PLAY IN 10 SECONDS)
    "Windows protected your PC" prompt the first time you open it.
    Click "More info" -> "Run anyway".
 
-4. Instant Starter Tutorial (Avril Lavigne — "Complicated"):
-   On first launch, Conduct automatically sets up "Complicated (Starter Tutorial)"
-   in forgiving `Wait-for-Me` mode (`Key: F`, `Clean Guitar`, `1-Hand Mode`).
-   Click "Start Tutorial (Complicated)" (or just raise your Left hand!) and follow
-   the plain-English finger cues at the top of the screen!
+4. Play Instantly with Edge-Docked Visual Hand Guides:
+   Conduct launches straight into lush built-in `Warm Synth` (native virtual-analog
+   synth engine with true infinite sustain!) with non-blocking `LEFT HAND` &
+   `RIGHT HAND` visual guides docked along the far edges of the screen (`?` toggles).
+   Want a guided song? Click `Tutorial ->` at the bottom of the `LEFT HAND` card
+   to launch Avril Lavigne's "Complicated (Starter Tutorial)" in forgiving `Wait-for-Me`
+   mode (`Key: F`, `Clean Guitar`, `Pop Strum`)!
 
 HOW TO PLAY CHORDS (`Mode: Chords`)
 -----------------------------------
@@ -146,51 +148,70 @@ Hold your palms facing your webcam:
     * Index+Pinky+Thumb  -> Chord VII
     * Closed Fist        -> Mute / Silence
     * Press `d` (or click `In-Key`) to unlock free wrist-tilt Major/Minor.
+    * Press `x` (or click `Shift: Off`) to enable optional vertical Accidental Shift
+      (raise Left hand high for +1 sharp `#`, lower Left hand low for -1 flat `b`).
 
-  RIGHT HAND (Voicing & Tone — when `2-Hand` mode is active):
+  RIGHT HAND (Voicing, Tone & Volume — when `2-Hand` mode is active):
     * 1 finger           -> Root Triad
     * 2 fingers          -> 1st Inversion (3rd in the bass)
     * 3 fingers          -> 7th Chord (Maj7 / Min7)
     * 4 fingers          -> Dom7 (Major) / Dim7 (Minor)
     * Thumb extended     -> Drop Octave (-8ve)
-    * Tilt wrist         -> Sweep warm-to-bright low-pass tone filter
+    * Tilt wrist         -> Sweep resonant virtual-analog / low-pass tone filter
+    * Press `v` (`Vol: Hand Y`) -> Raise/lower Right hand for wide expressive volume
+      swells (`8% - 100%`) with a live vertical volume meter along the right edge.
 
-HOW TO PLAY THEREMIN SOLO (`Mode: Theremin` — press `t`)
---------------------------------------------------------
-  * Right Hand Height    -> Continuous 2-octave melody pitch along the right pitch rail
-  * Right Wrist Tilt     -> Expressive vibrato
-  * Left Open Hand       -> Volume / expression swell (close Left fist to silence)
-  * Press `k`            -> Toggle `Scale-Snap` (always in key) vs `Glide` (true Theremin)
+LIVE CHORD LOOPER & THEREMIN SOLO OVERDUB (`l` + `t`)
+-----------------------------------------------------
+  * Press `l` (or click `Loop`) to arm the built-in Live Chord Looper—recording starts
+    automatically on the very first chord you play (zero dead air).
+  * Press `l` again to close the loop and play it continuously (press `l` again to
+    pause/resume; press `Shift+L` or click `x` to clear; press `Shift+S` to save to `songs/`).
+  * Press `t` (`Mode: Theremin`) while your chord loop is playing to solo live over
+    your own looped progression!
+      - Right Hand Height -> 2-octave melody pitch along the right-edge pitch rail
+      - Right Wrist Tilt  -> Expressive vibrato
+      - Left Open Hand    -> Lead expression swell (close Left fist to silence lead)
+      - Press `k`         -> Toggle `Scale-Snap` (always in key) vs `Glide` (Theremin)
 
-SONGBOOK, CHORDPRO IMPORTER, RECORDER, SOUNDFONTS & DAW MIDI
-------------------------------------------------------------
+INSTRUMENTS, GROOVE HOLD-LOOPING, SONGBOOK, SOUNDFONTS & DAW MIDI
+-----------------------------------------------------------------
+  * Hybrid Audio Engine (`1` - `7`):
+      - `1 Warm Synth`, `5 Bright Synth`, `6 Retro Synth`: Pure-Rust virtual-analog
+        polyphonic synthesizer with resonant analog filter, stereo chorus & lush reverb.
+      - `2 Electric Piano`, `3 Clean Guitar`, `4 Strings`, `7 Horns`: Built-in
+        GeneralUser-GS SoundFont (`SF2`) instruments.
+  * `Groove` (`b`)       : 5 universal modes (`Sustain`, `Synth Pulse`, `Pop Strum`,
+                           `Ballad Arp`, `Classic Arp`) that work across ALL 7 presets
+                           in Free Play (`<` / `>` adjusts BPM), Songs, and Live Loops!
   * `Songs` (`s`)        : Browse the built-in Avril Lavigne Songbook + warm-ups,
                            switch between `Wait-for-Me` and `Tempo` (50%-125%),
                            or click `+ Import` to import `.cho`/`.chopro`/`.txt`
                            chord sheets (all lyrics are automatically stripped).
-  * `Groove` (`b`)       : Cycle live accompaniment (`Off`, `Pop Strum`, `Ballad Arp`,
-                           `Classic Arp`) in both Free Play (`<` / `>` adjusts BPM) and Songs!
-  * `Rec` (`r`)          : Record your own chord progressions to `songs/my_take_NNN.json`.
+  * `Rec` (`r`)          : Record chord progressions to `songs/my_take_NNN.json`.
   * `SF2` (`u`)          : Hot-swap custom `.sf2` SoundFont banks live with zero clicks!
                            Drop `.sf2` files in `assets/soundfonts/` or click `+ Load .sf2...`.
   * `MIDI` (`o`) / `a`   : Send live Channel 1 MIDI chords, strums, CCs & pitch-bend into
                            FL Studio / Ableton (via `loopMIDI` or Windows 11 MIDI Loopback),
-                           and press `a` (`Synth Audio`) to mute/unmute built-in audio.
+                           and press `a` (`Audio: On/Off`) to mute/unmute built-in audio.
 
 KEYBOARD SHORTCUTS SUMMARY
 --------------------------
-  * `1` - `7`  : Switch instrument (1 Warm Synth, 2 Electric Piano, 3 Clean Guitar,
-                 4 Strings, 5 Bright Synth, 6 Retro Synth, 7 Horns)
-  * `[` / `]`  : Change musical key (C through B)
-  * `-` / `+`  : Adjust master volume in 5% steps (`v` toggles Hand-Y volume)
-  * `t` / `k`  : Switch `Chords <-> Theremin` / toggle `Scale-Snap <-> Glide`
-  * `b` / `,`/`.` : Cycle Groove (`Off / Pop Strum / Ballad Arp / Classic Arp`) / Free Play BPM
-  * `s` / `r`  : Open Songbook drawer / Start or stop Chord Recorder
-  * `u`        : Open custom `.sf2` SoundFont hot-swap menu
-  * `o` / `a`  : Cycle external DAW MIDI port / Toggle built-in Synth Audio
-  * `m` / `d`  : Toggle `1-Hand` vs `2-Hand` / Toggle `In-Key` vs `Tilt Maj/Min`
-  * `?` / `i`  : Toggle Visual Gesture Guide / Toggle FPS & MIDI inspector
-  * `q` or Esc : Quit cleanly
+  * `1` - `7`     : Switch instrument (1 Warm Synth, 2 Electric Piano, 3 Clean Guitar,
+                    4 Strings, 5 Bright Synth, 6 Retro Synth, 7 Horns)
+  * `[` / `]`     : Change musical key (C through B — live side guides update instantly!)
+  * `-` / `+`     : Adjust master volume in 5% steps (`v` toggles expressive `Vol: Hand Y`)
+  * `l` / `Shift+L` : Cycle Live Chord Looper (`Arm -> Record -> Play <-> Pause`) / Clear
+  * `Shift+S`     : Save current live loop to `songs/my_loop_NNN.json`
+  * `t` / `k`     : Switch `Chords <-> Theremin` / toggle `Scale-Snap <-> Glide`
+  * `b` / `,`/`.` : Cycle Groove (`Sustain / Synth Pulse / Pop Strum / Ballad Arp / Classic Arp`) / BPM
+  * `x` / `d`     : Toggle Left-hand `Shift: +/-1` (`#`/`b`) / Toggle `In-Key` vs `Tilt Maj/Min`
+  * `s` / `r`     : Open Songbook drawer / Start or stop Chord Recorder
+  * `u`           : Open custom `.sf2` SoundFont hot-swap menu
+  * `o` / `a`     : Cycle external DAW MIDI port / Toggle built-in Audio
+  * `m` / `f`     : Toggle `1-Hand` vs `2-Hand` / Toggle `Tone: Tilt` vs `Tone: Fixed`
+  * `?` / `i`     : Toggle Edge-Docked Visual Hand Guides / Toggle FPS & MIDI inspector
+  * `q` or Esc    : Quit cleanly
 
 TROUBLESHOOTING
 ---------------
@@ -355,6 +376,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "vision.harmony",
         "--hidden-import",
         "vision.hud",
+        "--hidden-import",
+        "vision.looper",
         "--hidden-import",
         "vision.songbook",
         "--hidden-import",

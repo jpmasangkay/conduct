@@ -9,6 +9,7 @@ use crate::filter::{
     sanitize_unit, StereoBiquadHighPass, StereoBiquadLowPass, StereoPeakLimiter,
     HIGH_PASS_CUTOFF_HZ,
 };
+use crate::va_synth::{VaPatch, VaSynth};
 
 /// Fixed internal render slice size (zero heap allocations in the real-time callback).
 pub const RENDER_CHUNK_FRAMES: usize = 64;
@@ -37,16 +38,18 @@ const LEAD_PITCH_BEND_SEMITONES: i32 = 12;
 /// Warm GM Reverb Send (CC 91) and Chorus Send (CC 93) for lush, natural chord transitions.
 const GM_REVERB_SEND: i32 = 62;
 const GM_CHORUS_SEND: i32 = 30;
-/// Per-sample volume smoothing time constant (15 ms prevents zipper noise).
-const VOLUME_SMOOTH_TAU_SECS: f32 = 0.015;
+/// Per-sample volume smoothing time constant (30 ms for silky Hand-Y volume swells).
+const VOLUME_SMOOTH_TAU_SECS: f32 = 0.030;
 /// Anti-click mute ramp duration on `panic()` (5 ms is perceptually instant yet click-free).
 const PANIC_FADE_SECS: f32 = 0.005;
 /// Anti-click fade-in duration when resuming from panic mute (2 ms).
 const RESUME_FADE_SECS: f32 = 0.002;
+/// Click-free crossfade duration when switching between native `VaSynth` and `rustysynth` (5 ms).
+const BUS_CROSSFADE_SECS: f32 = 0.005;
 /// Gentle upward chord strum stagger per note (24 ms within 22..26 ms spec).
 const STRUM_STEP_SECS: f32 = 0.024;
-/// Upper bound on concurrent sample-counted arpeggio/motif note gates (zero RT allocations).
-const MAX_ARP_GATES: usize = 16;
+/// Upper bound on concurrent sample-counted arpeggio/pulse/motif note gates (zero RT allocations).
+const MAX_ARP_GATES: usize = 32;
 /// Clean master headroom gain calibrated so 4–5 note chords peak around `0.60..0.74` at default volume.
 const MASTER_HEADROOM_GAIN: f32 = 5.30;
 
@@ -84,7 +87,7 @@ pub const PRESETS: [PresetSpec; 7] = [
         name: "Clean Guitar",
         bank: 0,
         program: 26, // GM Electric Guitar (Jazz — warm, clean) — plucked/strummed
-        gain_trim: 1.02,
+        gain_trim: 1.10,
         plucked: true,
     },
     PresetSpec {
@@ -125,6 +128,7 @@ pub const PRESETS: [PresetSpec; 7] = [
 #[derive(Clone, Copy, Debug)]
 pub struct EngineSnapshot {
     pub preset_index: usize,
+    pub using_custom_sf2: bool,
     pub target_volume: f32,
     pub target_filter: f32,
     pub local_audio_enabled: bool,
@@ -156,6 +160,7 @@ pub struct PreparedSoundFont {
     pub synth: Box<Synthesizer>,
     pub patch_map: [(i32, i32); PRESETS.len()],
     pub companion_patch: (i32, i32),
+    pub is_custom: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,6 +300,7 @@ pub fn resolve_patch_map_for_soundfont(soundfont: &SoundFont) -> [(i32, i32); PR
 pub fn build_prepared_soundfont(
     soundfont: &Arc<SoundFont>,
     sample_rate: u32,
+    is_custom: bool,
 ) -> Result<PreparedSoundFont, String> {
     if !(8_000..=384_000).contains(&sample_rate) {
         return Err(format!("Unsupported output sample rate: {sample_rate} Hz"));
@@ -321,15 +327,25 @@ pub fn build_prepared_soundfont(
         synth: Box::new(synth),
         patch_map,
         companion_patch,
+        is_custom,
     })
 }
 
-/// Real-time polyphonic SoundFont engine with:
-/// - `u128` shared-tone voice leading for sustained presets
-/// - 18 ms sample-counted low-to-high strum stagger for plucked presets (`Electric Piano`, `Clean Guitar`)
-/// - 85 Hz Butterworth high-pass + 250..4500 Hz Butterworth low-pass + stereo-linked peak limiter
+/// Hybrid Real-Time Synth Engine:
+/// - Native pure-Rust `VaSynth` (PolyBLEP + 4x warmth + Cytomic ZDF resonant SVF + Freeverb)
+///   for `Warm Synth` (0), `Bright Synth` (4), and `Retro Synth` (5) on the default bank.
+/// - `rustysynth` (`GeneralUser-GS.sf2` + hot-swappable custom `.sf2`) with non-resonant Q=0.707 LP
+///   for `Electric Piano` (1), `Clean Guitar` (2), `Strings` (3), `Horns` (6), and custom `.sf2`s.
+/// - Click-free 5 ms bus crossfade, 85 Hz speaker-protection HPF, and stereo 0.88 peak limiter.
 pub struct ChordEngine {
     synth: Box<Synthesizer>,
+    va_synth: Box<VaSynth>,
+    using_custom_sf2: bool,
+    va_bus_gain: f32,
+    va_bus_target: f32,
+    sf2_bus_gain: f32,
+    sf2_bus_target: f32,
+    bus_crossfade_step: f32,
     patch_map: [(i32, i32); PRESETS.len()],
     pending_swap: Option<PreparedSoundFont>,
     retired_synth: Option<Box<Synthesizer>>,
@@ -360,20 +376,23 @@ pub struct ChordEngine {
     gate: GateState,
     scratch_left: [f32; RENDER_CHUNK_FRAMES],
     scratch_right: [f32; RENDER_CHUNK_FRAMES],
+    va_scratch_left: [f32; RENDER_CHUNK_FRAMES],
+    va_scratch_right: [f32; RENDER_CHUNK_FRAMES],
 }
 
 impl ChordEngine {
     pub fn new(soundfont: &Arc<SoundFont>, sample_rate: u32) -> Result<Self, String> {
-        let mut prepared = build_prepared_soundfont(soundfont, sample_rate)?;
+        let mut prepared = build_prepared_soundfont(soundfont, sample_rate, false)?;
 
         let sr_f32 = sample_rate as f32;
         let volume_smooth_alpha = 1.0 - (-1.0 / (VOLUME_SMOOTH_TAU_SECS * sr_f32)).exp();
         let panic_frames = (PANIC_FADE_SECS * sr_f32).max(16.0);
         let resume_frames = (RESUME_FADE_SECS * sr_f32).max(8.0);
+        let crossfade_frames = (BUS_CROSSFADE_SECS * sr_f32).max(16.0);
         let strum_step_frames = ((STRUM_STEP_SECS * sr_f32).round() as u32).max(1);
 
         let initial_volume = 0.75f32;
-        let initial_filter = 0.68f32;
+        let initial_filter = 0.50f32;
 
         let (b0, p0) = prepared.patch_map[0];
         let (cb, cp) = prepared.companion_patch;
@@ -382,8 +401,18 @@ impl ChordEngine {
         apply_channel_bank_program(&mut prepared.synth, LEAD_MIDI_CHANNEL, b0, p0);
         configure_lead_channel_controllers(&mut prepared.synth);
 
+        let mut va_synth = VaSynth::new(sample_rate, initial_filter);
+        va_synth.set_patch(VaPatch::Warm);
+
         let engine = Self {
             synth: prepared.synth,
+            va_synth,
+            using_custom_sf2: false,
+            va_bus_gain: 1.0,
+            va_bus_target: 1.0,
+            sf2_bus_gain: 0.0,
+            sf2_bus_target: 0.0,
+            bus_crossfade_step: 1.0 / crossfade_frames,
             patch_map: prepared.patch_map,
             pending_swap: None,
             retired_synth: None,
@@ -414,16 +443,25 @@ impl ChordEngine {
             gate: GateState::Active,
             scratch_left: [0.0; RENDER_CHUNK_FRAMES],
             scratch_right: [0.0; RENDER_CHUNK_FRAMES],
+            va_scratch_left: [0.0; RENDER_CHUNK_FRAMES],
+            va_scratch_right: [0.0; RENDER_CHUNK_FRAMES],
         };
 
         assert_eq!(engine.sounding_notes_mask, 0);
         assert_eq!(engine.current_preset().program, PRESETS[0].program);
+        assert!(engine.using_va_synth());
         Ok(engine)
+    }
+
+    #[inline]
+    pub fn using_va_synth(&self) -> bool {
+        !self.using_custom_sf2 && VaPatch::from_preset_index(self.current_preset_index).is_some()
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
             preset_index: self.current_preset_index,
+            using_custom_sf2: self.using_custom_sf2,
             target_volume: self.target_volume,
             target_filter: self.low_pass.target_cutoff_norm(),
             local_audio_enabled: self.local_audio_target >= 0.5,
@@ -439,6 +477,16 @@ impl ChordEngine {
     pub fn restore_snapshot(&mut self, snap: EngineSnapshot) {
         let clamped_idx = snap.preset_index.min(PRESETS.len() - 1);
         self.current_preset_index = clamped_idx;
+        self.using_custom_sf2 = snap.using_custom_sf2;
+        if let Some(patch) = VaPatch::from_preset_index(clamped_idx) {
+            self.va_synth.set_patch(patch);
+        }
+        let use_va = self.using_va_synth();
+        self.va_bus_gain = if use_va { 1.0 } else { 0.0 };
+        self.va_bus_target = self.va_bus_gain;
+        self.sf2_bus_gain = if use_va { 0.0 } else { 1.0 };
+        self.sf2_bus_target = self.sf2_bus_gain;
+
         let (bank, prog) = self.patch_map[clamped_idx];
         let (cb, cp) = self.companion_patch;
         apply_channel_bank_program(&mut self.synth, SYNTH_MIDI_CHANNEL, bank, prog);
@@ -453,6 +501,7 @@ impl ChordEngine {
         self.local_audio_current = local_g;
         self.local_audio_target = local_g;
         self.low_pass = StereoBiquadLowPass::new(self.sample_rate, snap.target_filter);
+        self.va_synth.set_filter_norm(snap.target_filter);
         self.last_velocity = snap.last_velocity.clamp(1, 127);
         self.sounding_notes_mask = 0;
         self.target_chord_mask = 0;
@@ -533,9 +582,34 @@ impl ChordEngine {
         if target_mask == 0 {
             self.strum_len = 0;
             self.release_mask(self.sounding_notes_mask);
+            self.va_synth.release_all_chord_and_arp_voices();
             self.sounding_notes_mask = 0;
             self.target_chord_mask = 0;
             self.release_all_arp_gates();
+            return;
+        }
+
+        if self.using_va_synth() {
+            // Native VaSynth: infinite-sustain shared-tone voice leading (S = 1.0)
+            self.strum_len = 0;
+            let to_release = self.sounding_notes_mask & !target_mask;
+            let to_trigger = target_mask & !self.sounding_notes_mask;
+            assert_eq!(to_release & to_trigger, 0);
+
+            let mut rel = to_release;
+            while rel != 0 {
+                let note = rel.trailing_zeros() as i32;
+                rel &= rel - 1;
+                self.va_synth.chord_note_off(note);
+            }
+            let mut trig = to_trigger;
+            while trig != 0 {
+                let note = trig.trailing_zeros() as i32;
+                trig &= trig - 1;
+                self.va_synth.chord_note_on(note, self.last_velocity);
+            }
+            self.sounding_notes_mask = target_mask;
+            self.target_chord_mask = target_mask;
             return;
         }
 
@@ -614,25 +688,49 @@ impl ChordEngine {
         }
     }
 
-    /// Select one of the 7 musical presets (`0..=6`).
+    /// Select one of the 7 musical presets (`0..=6`) with click-free 5 ms VA/SF2 crossfade.
     pub fn set_preset(&mut self, index: usize) {
         let clamped_idx = index.min(PRESETS.len() - 1);
         if clamped_idx == self.current_preset_index {
             return;
         }
 
+        let was_va = self.using_va_synth();
         let held_target = self.target_chord_mask;
         let held_lead = self.active_lead_note;
-        self.release_mask(self.sounding_notes_mask);
-        if (0..=127).contains(&held_lead) {
-            self.synth.note_off(LEAD_MIDI_CHANNEL, held_lead);
+
+        self.current_preset_index = clamped_idx;
+        let now_va = self.using_va_synth();
+        if let Some(patch) = VaPatch::from_preset_index(clamped_idx) {
+            self.va_synth.set_patch(patch);
+        }
+
+        // Switching within native VaSynth presets updates patch timbre smoothly in-place!
+        if was_va && now_va {
+            assert_eq!(self.current_preset_index, clamped_idx);
+            assert_eq!(self.target_chord_mask, held_target);
+            return;
+        }
+
+        // Release notes cleanly on outgoing synth engine (no stuck notes!)
+        if was_va {
+            self.va_synth.release_all_chord_and_arp_voices();
+            self.va_synth.set_lead_note(-1);
+        } else {
+            self.release_mask(self.sounding_notes_mask);
+            self.release_all_arp_gates();
+            if (0..=127).contains(&held_lead) {
+                self.synth.note_off(LEAD_MIDI_CHANNEL, held_lead);
+            }
         }
         self.sounding_notes_mask = 0;
         self.target_chord_mask = 0;
         self.strum_len = 0;
         self.active_lead_note = -1;
 
-        self.current_preset_index = clamped_idx;
+        self.va_bus_target = if now_va { 1.0 } else { 0.0 };
+        self.sf2_bus_target = if now_va { 0.0 } else { 1.0 };
+
         let (bank, prog) = self.patch_map[clamped_idx];
         let (cb, cp) = self.companion_patch;
         apply_channel_bank_program(&mut self.synth, SYNTH_MIDI_CHANNEL, bank, prog);
@@ -669,23 +767,12 @@ impl ChordEngine {
             return;
         }
         if next >= 0 {
-            match self.gate {
-                GateState::Muted => {
-                    self.gate = GateState::FadingIn {
-                        current: 0.0,
-                        step: self.resume_step,
-                    };
-                }
-                GateState::Panicking { current, .. } => {
-                    self.gate = GateState::FadingIn {
-                        current,
-                        step: self.resume_step,
-                    };
-                }
-                GateState::Active
-                | GateState::FadingIn { .. }
-                | GateState::SwappingOut { .. } => {}
-            }
+            self.wake_gate_if_needed();
+        }
+        if self.using_va_synth() {
+            self.active_lead_note = next;
+            self.va_synth.set_lead_note(next);
+            return;
         }
         if (0..=127).contains(&self.active_lead_note) {
             self.synth.note_off(LEAD_MIDI_CHANNEL, self.active_lead_note);
@@ -697,7 +784,7 @@ impl ChordEngine {
         }
     }
 
-    /// Set continuous lead pitch bend in `-1.0..=1.0` (`±12` semitones via RPN 0,0).
+    /// Set continuous lead pitch bend in `-1.0..=1.0` (`±12` semitones via RPN 0,0 / VaLeadVoice).
     pub fn set_lead_pitch(&mut self, bend_unit: f32) {
         let clean = if bend_unit.is_finite() {
             bend_unit.clamp(-1.0, 1.0)
@@ -705,6 +792,7 @@ impl ChordEngine {
             0.0
         };
         self.lead_pitch_bend = clean;
+        self.va_synth.set_lead_pitch_bend(clean);
         let bend_14 = ((clean * 8191.0) + 8192.0).round().clamp(0.0, 16383.0) as i32;
         let lsb = bend_14 & 0x7F;
         let msb = (bend_14 >> 7) & 0x7F;
@@ -712,10 +800,11 @@ impl ChordEngine {
             .process_midi_message(LEAD_MIDI_CHANNEL, 0xE0, lsb, msb);
     }
 
-    /// Set 14-bit lead expression (`0.0..=1.0` -> CC 11 + CC 43) on `LEAD_MIDI_CHANNEL`.
+    /// Set 14-bit lead expression (`0.0..=1.0` -> CC 11 + CC 43 & VaLeadVoice).
     pub fn set_lead_expression(&mut self, expr_norm: f32) {
         let clean = sanitize_unit(expr_norm);
         self.lead_expression = clean;
+        self.va_synth.set_lead_expression(clean);
         let expr_14 = (clean * 16383.0).round().clamp(0.0, 16383.0) as i32;
         let coarse = (expr_14 >> 7) & 0x7F;
         let fine = expr_14 & 0x7F;
@@ -725,10 +814,11 @@ impl ChordEngine {
             .process_midi_message(LEAD_MIDI_CHANNEL, 0xB0, 0x2B, fine);
     }
 
-    /// Set lead vibrato / modulation wheel (`0.0..=1.0` -> CC 1 + CC 33) on `LEAD_MIDI_CHANNEL`.
+    /// Set lead vibrato / modulation wheel (`0.0..=1.0` -> CC 1 + CC 33 & VaLeadVoice).
     pub fn set_lead_vibrato(&mut self, vib_norm: f32) {
         let clean = sanitize_unit(vib_norm);
         self.lead_vibrato = clean;
+        self.va_synth.set_lead_vibrato(clean);
         let mod_14 = (clean * 16383.0).round().clamp(0.0, 16383.0) as i32;
         let coarse = (mod_14 >> 7) & 0x7F;
         let fine = mod_14 & 0x7F;
@@ -746,6 +836,7 @@ impl ChordEngine {
     #[inline]
     pub fn set_filter(&mut self, cutoff_norm: f32) {
         self.low_pass.set_cutoff_norm(cutoff_norm);
+        self.va_synth.set_filter_norm(cutoff_norm);
     }
 
     /// Smoothly mute (`false`) or unmute (`true`) built-in SoundFont audio when driving an external DAW.
@@ -796,14 +887,19 @@ impl ChordEngine {
             ordered_len = count;
         }
 
+        let use_va = self.using_va_synth();
         for (order_idx, &note) in ordered[..ordered_len].iter().enumerate() {
             let tapered = (base_vel - (order_idx as i32) * 3).clamp(32, 127);
             if order_idx == 0 {
                 let bit = 1u128 << (note as u32);
-                if (self.sounding_notes_mask & bit) != 0 {
-                    self.synth.note_off(SYNTH_MIDI_CHANNEL, note);
+                if use_va {
+                    self.va_synth.chord_note_retrigger(note, tapered);
+                } else {
+                    if (self.sounding_notes_mask & bit) != 0 {
+                        self.synth.note_off(SYNTH_MIDI_CHANNEL, note);
+                    }
+                    self.synth.note_on(SYNTH_MIDI_CHANNEL, note, tapered);
                 }
-                self.synth.note_on(SYNTH_MIDI_CHANNEL, note, tapered);
                 self.sounding_notes_mask |= bit;
             } else if self.strum_len < MAX_CHORD_NOTES {
                 self.strum_queue[self.strum_len] = PendingStrumNote {
@@ -816,7 +912,7 @@ impl ChordEngine {
         }
     }
 
-    /// Trigger a sample-counted arpeggio or companion motif note with automatic note-off (zero RT allocations).
+    /// Trigger a sample-counted arpeggio, Synth Pulse, or companion motif note (zero RT allocations).
     pub fn trigger_arp_note(
         &mut self,
         note: i32,
@@ -828,6 +924,12 @@ impl ChordEngine {
             return;
         }
         self.wake_gate_if_needed();
+
+        if self.using_va_synth() {
+            self.va_synth
+                .trigger_timed_note(note, velocity, duration_ms, companion);
+            return;
+        }
 
         let channel = if companion {
             COMPANION_MIDI_CHANNEL
@@ -915,6 +1017,8 @@ impl ChordEngine {
         self.lead_pitch_bend = 0.0;
         self.lead_vibrato = 0.0;
         self.synth.note_off_all(false);
+        self.va_synth.release_all_chord_and_arp_voices();
+        self.va_synth.set_lead_note(-1);
 
         let start_level = match self.gate {
             GateState::Active => 1.0,
@@ -938,6 +1042,7 @@ impl ChordEngine {
 
     fn complete_panic_reset(&mut self) {
         self.synth.reset();
+        self.va_synth.panic_reset();
         self.high_pass.reset_state();
         self.low_pass.reset_state();
         self.limiter.reset_state();
@@ -998,14 +1103,25 @@ impl ChordEngine {
         self.retired_synth = Some(prep.synth);
         self.patch_map = prep.patch_map;
         self.companion_patch = prep.companion_patch;
+        self.using_custom_sf2 = prep.is_custom;
         self.arp_gates = [ArpVoiceGate::default(); MAX_ARP_GATES];
+
+        self.va_synth.release_all_chord_and_arp_voices();
+        self.va_synth.set_lead_note(-1);
+        let use_va = self.using_va_synth();
+        self.va_bus_gain = if use_va { 1.0 } else { 0.0 };
+        self.va_bus_target = self.va_bus_gain;
+        self.sf2_bus_gain = if use_va { 0.0 } else { 1.0 };
+        self.sf2_bus_target = self.sf2_bus_gain;
 
         self.high_pass.reset_state();
         self.low_pass.reset_state();
         self.limiter.reset_state();
 
         let (bank, prog) = self.patch_map[self.current_preset_index];
+        let (cb, cp) = self.companion_patch;
         apply_channel_bank_program(&mut self.synth, SYNTH_MIDI_CHANNEL, bank, prog);
+        apply_channel_bank_program(&mut self.synth, COMPANION_MIDI_CHANNEL, cb, cp);
         apply_channel_bank_program(&mut self.synth, LEAD_MIDI_CHANNEL, bank, prog);
         configure_lead_channel_controllers(&mut self.synth);
         self.set_lead_pitch(self.lead_pitch_bend);
@@ -1045,16 +1161,22 @@ impl ChordEngine {
         if self.strum_len == 0 {
             return;
         }
+        let use_va = self.using_va_synth();
         let mut write_idx = 0usize;
         for read_idx in 0..self.strum_len {
             let mut item = self.strum_queue[read_idx];
             if item.frames_remaining <= frames_elapsed {
                 let bit = 1u128 << (item.note as u32);
-                if (self.sounding_notes_mask & bit) != 0 {
-                    self.synth.note_off(SYNTH_MIDI_CHANNEL, item.note);
+                if use_va {
+                    self.va_synth
+                        .chord_note_retrigger(item.note, item.velocity);
+                } else {
+                    if (self.sounding_notes_mask & bit) != 0 {
+                        self.synth.note_off(SYNTH_MIDI_CHANNEL, item.note);
+                    }
+                    self.synth
+                        .note_on(SYNTH_MIDI_CHANNEL, item.note, item.velocity);
                 }
-                self.synth
-                    .note_on(SYNTH_MIDI_CHANNEL, item.note, item.velocity);
                 self.sounding_notes_mask |= bit;
             } else {
                 item.frames_remaining -= frames_elapsed;
@@ -1183,45 +1305,88 @@ impl ChordEngine {
         self.advance_strum(chunk_len as u32);
         self.advance_arp_gates(chunk_len as u32);
 
-        self.synth.render(
-            &mut self.scratch_left[..chunk_len],
-            &mut self.scratch_right[..chunk_len],
-        );
+        let render_sf2 = self.sf2_bus_gain > 0.0 || self.sf2_bus_target > 0.0;
+        let render_va = self.va_bus_gain > 0.0 || self.va_bus_target > 0.0;
+
+        if render_sf2 {
+            self.synth.render(
+                &mut self.scratch_left[..chunk_len],
+                &mut self.scratch_right[..chunk_len],
+            );
+        } else {
+            self.scratch_left[..chunk_len].fill(0.0);
+            self.scratch_right[..chunk_len].fill(0.0);
+        }
+
+        if render_va {
+            self.va_synth.render(
+                &mut self.va_scratch_left[..chunk_len],
+                &mut self.va_scratch_right[..chunk_len],
+            );
+        } else {
+            self.va_scratch_left[..chunk_len].fill(0.0);
+            self.va_scratch_right[..chunk_len].fill(0.0);
+        }
 
         let preset_trim = PRESETS[self.current_preset_index].gain_trim;
+        let sf2_scale = MASTER_HEADROOM_GAIN * preset_trim;
+        let xf_step = self.bus_crossfade_step;
+
         for i in 0..chunk_len {
             self.current_volume +=
                 self.volume_smooth_alpha * (self.target_volume - self.current_volume);
             self.local_audio_current +=
                 self.volume_smooth_alpha * (self.local_audio_target - self.local_audio_current);
+
+            // Smooth 5 ms linear bus crossfade between native VaSynth and rustysynth
+            self.va_bus_gain = step_towards(self.va_bus_gain, self.va_bus_target, xf_step);
+            self.sf2_bus_gain = step_towards(self.sf2_bus_gain, self.sf2_bus_target, xf_step);
+
             let was_swapping = matches!(self.gate, GateState::SwappingOut { .. });
             let gate_gain = self.advance_gate();
             if was_swapping && !matches!(self.gate, GateState::SwappingOut { .. }) {
-                // Zero remainder of old-synth scratch block at exact 0.0 splice point
                 for z in i..chunk_len {
                     self.scratch_left[z] = 0.0;
                     self.scratch_right[z] = 0.0;
+                    self.va_scratch_left[z] = 0.0;
+                    self.va_scratch_right[z] = 0.0;
                 }
             }
 
-            let raw_l = self.scratch_left[i];
-            let raw_r = self.scratch_right[i];
+            // 1. Acoustic / SF2 path: non-resonant Butterworth Q=0.707 low-pass
+            let (sf2_l, sf2_r) = self
+                .low_pass
+                .process_frame(self.scratch_left[i], self.scratch_right[i]);
 
-            // 1. 85 Hz Butterworth high-pass (cleans laptop speaker cone-rattling sub-bass)
-            let (hp_l, hp_r) = self.high_pass.process_frame(raw_l, raw_r);
-            // 2. Non-resonant (Q=0.707) 250..4500 Hz tone low-pass
-            let (lp_l, lp_r) = self.low_pass.process_frame(hp_l, hp_r);
-            // 3. Clean gain + stereo-linked envelope peak limiter (0.88 ceiling, zero waveshaper IMD)
-            let gain = self.current_volume
-                * self.local_audio_current
-                * gate_gain
-                * MASTER_HEADROOM_GAIN
-                * preset_trim;
-            let (out_l, out_r) = self.limiter.process_frame(lp_l * gain, lp_r * gain);
+            // 2. Sum SF2 + native VaSynth (which already ran 4x warmth + Cytomic ZDF resonant SVF + Freeverb)
+            let bus_l = sf2_l * (sf2_scale * self.sf2_bus_gain)
+                + self.va_scratch_left[i] * self.va_bus_gain;
+            let bus_r = sf2_r * (sf2_scale * self.sf2_bus_gain)
+                + self.va_scratch_right[i] * self.va_bus_gain;
+
+            // 3. Shared 85 Hz Butterworth high-pass (cleans laptop speaker rumble & any micro DC)
+            let (hp_l, hp_r) = self.high_pass.process_frame(bus_l, bus_r);
+
+            // 4. Master volume + local-audio + panic gate + transparent 0.88 stereo peak limiter
+            let master_gain = self.current_volume * self.local_audio_current * gate_gain;
+            let (out_l, out_r) = self
+                .limiter
+                .process_frame(hp_l * master_gain, hp_r * master_gain);
 
             self.scratch_left[i] = out_l;
             self.scratch_right[i] = out_r;
         }
+    }
+}
+
+#[inline]
+fn step_towards(current: f32, target: f32, max_step: f32) -> f32 {
+    if current < target {
+        (current + max_step).min(target)
+    } else if current > target {
+        (current - max_step).max(target)
+    } else {
+        target
     }
 }
 
@@ -1424,13 +1589,14 @@ mod tests {
         let (mut swap_tx, mut swap_rx) = rtrb::RingBuffer::<PreparedSoundFont>::new(4);
         let (mut retire_tx, mut retire_rx) = rtrb::RingBuffer::<Box<Synthesizer>>::new(4);
 
-        let prepared = build_prepared_soundfont(&sf, 48_000).expect("prepared sf2");
+        let prepared = build_prepared_soundfont(&sf, 48_000, true).expect("prepared sf2");
         swap_tx.push(prepared).expect("push prepared");
 
         // Trigger swap -> 5 ms fade-out (240 samples @ 48 kHz) -> swap -> 5 ms fade-in
         engine.poll_soundfont_swap(&mut swap_rx, &mut retire_tx);
         engine.render_stereo(&mut left, &mut right);
         engine.poll_soundfont_swap(&mut swap_rx, &mut retire_tx);
+        assert!(!engine.using_va_synth(), "custom .sf2 should route through rustysynth");
 
         // Old Box<Synthesizer> must have been handed back across retire_rx (zero RT drop!)
         let retired = retire_rx.pop().expect("old synth retired off-thread");
@@ -1470,5 +1636,164 @@ mod tests {
         assert!(engine.arp_gates.iter().any(|g| g.active));
         engine.render_stereo(&mut left, &mut right);
         assert!(engine.arp_gates.iter().all(|g| !g.active));
+    }
+
+    #[test]
+    fn va_synth_patches_filter_sweep_and_simultaneous_theremin() {
+        let sf = load_test_sf2();
+        let mut engine = ChordEngine::new(&sf, 48_000).expect("engine init");
+        engine.set_volume(0.75);
+
+        let mut left = vec![0.0f32; 9_600]; // 200 ms
+        let mut right = vec![0.0f32; 9_600];
+
+        for preset_idx in [0usize, 4, 5] {
+            engine.set_preset(preset_idx);
+            assert!(engine.using_va_synth());
+            engine.set_chord(&[48, 60, 64, 67], DEFAULT_CHORD_VELOCITY);
+
+            // Measure high-frequency spectral brightness (first-difference RMS) across 0.0 -> 0.5 -> 1.0
+            let mut hf_energy = [0.0f32; 3];
+            for (slot, flt) in [0.0f32, 0.5, 1.0].into_iter().enumerate() {
+                engine.set_filter(flt);
+                // Settle 35 ms filter smoothing before measuring
+                engine.render_stereo(&mut left, &mut right);
+                engine.render_stereo(&mut left, &mut right);
+
+                let mut diff_sq = 0.0f32;
+                let mut peak = 0.0f32;
+                for i in 1..left.len() {
+                    let l = left[i];
+                    let r = right[i];
+                    assert!(l.is_finite() && r.is_finite(), "NaN/Inf on VA preset {preset_idx} flt={flt}");
+                    peak = peak.max(l.abs()).max(r.abs());
+                    let dl = l - left[i - 1];
+                    diff_sq += dl * dl;
+                }
+                assert!(
+                    peak > 0.12 && peak <= LIMITER_CEILING + 1.0e-5,
+                    "VA preset {preset_idx} flt={flt} bad peak={peak}"
+                );
+                hf_energy[slot] = (diff_sq / (left.len() as f32)).sqrt();
+            }
+            assert!(
+                hf_energy[2] > hf_energy[0] * 1.8,
+                "VA preset {preset_idx} resonant filter sweep too subtle: dark={}, mid={}, bright={}",
+                hf_energy[0],
+                hf_energy[1],
+                hf_energy[2]
+            );
+
+            // Simultaneous chord + Theremin lead solo without stealing chord voices or clipping
+            engine.set_filter(0.65);
+            engine.set_lead_expression(0.90);
+            engine.set_lead_vibrato(0.35);
+            engine.set_lead_note(79); // G5
+            engine.set_lead_pitch(0.25);
+            engine.render_stereo(&mut left, &mut right);
+            let solo_peak = left
+                .iter()
+                .chain(right.iter())
+                .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            assert!(solo_peak > 0.25 && solo_peak <= LIMITER_CEILING + 1.0e-5);
+            assert_eq!(
+                engine.active_notes_mask(),
+                (1u128 << 48) | (1u128 << 60) | (1u128 << 64) | (1u128 << 67)
+            );
+
+            engine.set_lead_note(-1);
+            engine.set_chord(&[], 0);
+            engine.panic();
+            let mut flush_l = vec![0.0f32; 512];
+            let mut flush_r = vec![0.0f32; 512];
+            engine.render_stereo(&mut flush_l, &mut flush_r);
+        }
+    }
+
+    #[test]
+    fn ten_second_infinite_sustain_regression_across_all_sustained_presets() {
+        let sf = load_test_sf2();
+        let mut engine = ChordEngine::new(&sf, 48_000).expect("engine init");
+        engine.set_volume(0.75);
+        engine.set_filter(0.65);
+
+        // Render 10 full seconds in 1-second chunks for Warm Synth (0), Strings (3),
+        // Bright Synth (4), Retro Synth (5), and Horns (6) with ZERO new commands!
+        let mut left = vec![0.0f32; 48_000];
+        let mut right = vec![0.0f32; 48_000];
+
+        for preset_idx in [0usize, 3, 4, 5, 6] {
+            engine.set_preset(preset_idx);
+            engine.set_chord(&[48, 60, 64, 67], DEFAULT_CHORD_VELOCITY);
+
+            let mut sec1_rms = 0.0f32;
+            let mut sec10_rms = 0.0f32;
+            for sec in 0..10 {
+                engine.render_stereo(&mut left, &mut right);
+                let sq_sum: f32 = left
+                    .iter()
+                    .zip(right.iter())
+                    .map(|(&l, &r)| {
+                        assert!(l.is_finite() && r.is_finite());
+                        0.5 * (l * l + r * r)
+                    })
+                    .sum();
+                let rms = (sq_sum / (left.len() as f32)).sqrt();
+                if sec == 1 {
+                    sec1_rms = rms;
+                }
+                if sec == 9 {
+                    sec10_rms = rms;
+                }
+            }
+
+            assert!(
+                sec1_rms > 0.08,
+                "Preset [{}] '{}' too quiet at sec 1..2: rms={sec1_rms}",
+                preset_idx,
+                PRESETS[preset_idx].name
+            );
+            assert!(
+                sec10_rms > 0.08 && sec10_rms >= sec1_rms * 0.55,
+                "Preset [{}] '{}' decayed during 10-second hold! sec1_rms={sec1_rms:.4}, sec10_rms={sec10_rms:.4}",
+                preset_idx,
+                PRESETS[preset_idx].name
+            );
+
+            engine.panic();
+            let mut fl = vec![0.0f32; 512];
+            let mut fr = vec![0.0f32; 512];
+            engine.render_stereo(&mut fl, &mut fr);
+        }
+    }
+
+    #[test]
+    fn va_to_sf2_preset_switch_crossfades_cleanly_without_clicks() {
+        let sf = load_test_sf2();
+        let mut engine = ChordEngine::new(&sf, 48_000).expect("engine init");
+        engine.set_volume(0.75);
+        engine.set_filter(0.65);
+        engine.set_preset(0); // Warm Synth (VaSynth)
+        engine.set_chord(&[48, 60, 64, 67], DEFAULT_CHORD_VELOCITY);
+
+        let mut left = vec![0.0f32; 4_800];
+        let mut right = vec![0.0f32; 4_800];
+        engine.render_stereo(&mut left, &mut right);
+
+        for next_idx in [1usize, 4, 2, 5, 3, 0] {
+            let prev_last = left[left.len() - 1];
+            engine.set_preset(next_idx);
+            engine.render_stereo(&mut left, &mut right);
+            let step_jump = (left[0] - prev_last).abs();
+            assert!(
+                step_jump < 0.25,
+                "Abrupt click switching to preset {next_idx}: jump={step_jump}"
+            );
+            let peak = left
+                .iter()
+                .chain(right.iter())
+                .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            assert!(peak > 0.08 && peak <= LIMITER_CEILING + 1.0e-5);
+        }
     }
 }

@@ -21,6 +21,7 @@ from vision.songbook import (  # noqa: E402
     PracticeSession,
     cycle_groove_kind,
     default_groove_for_bpm,
+    default_groove_for_preset,
     discover_songs,
     format_groove_hud_label,
     format_hand_cue,
@@ -256,25 +257,92 @@ class SongbookTests(unittest.TestCase):
             self.assertEqual(slow_spec.groove, "ballad_arp")
             self.assertEqual(fast_spec.groove, "pop_strum")
 
-        # Cycle order: off -> pop_strum -> ballad_arp -> classic_arp -> off
-        g = cycle_groove_kind("off")
+        # Smart preset defaults: sustained presets -> sustain, E.Piano -> ballad_arp, Clean Guitar -> pop_strum
+        self.assertEqual(default_groove_for_preset(0), "sustain")
+        self.assertEqual(default_groove_for_preset(1), "ballad_arp")
+        self.assertEqual(default_groove_for_preset(2), "pop_strum")
+        self.assertEqual(default_groove_for_preset(3), "sustain")
+        self.assertEqual(default_groove_for_preset(4), "sustain")
+        self.assertEqual(default_groove_for_preset(5), "sustain")
+        self.assertEqual(default_groove_for_preset(6), "sustain")
+
+        # 5-mode universal cycle: sustain -> synth_pulse -> pop_strum -> ballad_arp -> classic_arp -> sustain
+        g = cycle_groove_kind("sustain")
+        self.assertEqual(g, "synth_pulse")
+        self.assertEqual(format_groove_hud_label(g), "Groove: Synth Pulse")
+        g = cycle_groove_kind(g)
         self.assertEqual(g, "pop_strum")
         self.assertEqual(format_groove_hud_label(g), "Groove: Pop Strum")
-        self.assertEqual(cycle_groove_kind("classic_arp"), "off")
+        g = cycle_groove_kind(g)
+        self.assertEqual(g, "ballad_arp")
+        g = cycle_groove_kind(g)
+        self.assertEqual(g, "classic_arp")
+        self.assertEqual(cycle_groove_kind(g), "sustain")
+        # Legacy JSON value "off" migrates cleanly to "sustain" during schema parsing
+        legacy_song = parse_song_dict(
+            {
+                "id": "legacy_test",
+                "title": "Legacy",
+                "artist": "Test",
+                "difficulty": "Easy",
+                "recommended_preset": "Warm Synth",
+                "key": "C",
+                "bpm": 82,
+                "beats_per_bar": 4,
+                "groove": "off",
+                "steps": [
+                    {
+                        "section": "Verse",
+                        "symbol": "C",
+                        "degree": 1,
+                        "quality": "Major",
+                        "voicing": "Root",
+                        "octave": 0,
+                        "beats": 4,
+                    }
+                ],
+            }
+        )
+        self.assertEqual(legacy_song.groove, "sustain")
 
-        # Exercise GrooveEngine across Free Play & Canon in D companion motif + clean mute stop
+        # Exercise GrooveEngine across Free Play (including Synth Pulse) & Canon in D + clean mute stop
         fake = FakeOscSender()
         bridge = SynthOscBridge(sender=fake)
         ge = GrooveEngine()
         chord_d = (50, 62, 66, 69)
 
+        # 0. Synth Pulse: continuous rhythmic 8th-note gated chord pulses while held + beat-1 resync on change
+        for i in range(18):
+            ge.tick(
+                midi_notes=chord_d,
+                mode="synth_pulse",
+                bpm=120,
+                now_s=i * 0.12,
+                osc_bridge=bridge,
+            )
+        pulse_msgs = [m for m in fake.messages if m[0] == "/synth/arp_note"]
+        # At 120 BPM (0.25s 8th-note slots) across 2.04s => 9 slots x 4 notes = 36 gated pulses!
+        self.assertGreaterEqual(len(pulse_msgs), 24)
+        # Immediate chord change resyncs to beat 1 cleanly firing the new chord's notes immediately
+        fake.messages.clear()
+        ge.tick(
+            midi_notes=(48, 60, 64, 67),
+            mode="synth_pulse",
+            bpm=120,
+            now_s=2.25,
+            osc_bridge=bridge,
+        )
+        resync_notes = [m[1][0] for m in fake.messages if m[0] == "/synth/arp_note"]  # type: ignore[index]
+        self.assertEqual(resync_notes, [48, 60, 64, 67])
+
         # 1. Pop Strum: sends initial chord then Down/Up /synth/strum accents across a bar
+        fake.messages.clear()
         for i in range(25):
             ge.tick(
                 midi_notes=chord_d,
                 mode="pop_strum",
                 bpm=120,
-                now_s=i * 0.10,
+                now_s=3.0 + i * 0.10,
                 osc_bridge=bridge,
             )
         strum_msgs = [m for m in fake.messages if m[0] == "/synth/strum"]
@@ -289,7 +357,7 @@ class SongbookTests(unittest.TestCase):
                 midi_notes=(48, 60, 64, 67),
                 mode="ballad_arp",
                 bpm=100,
-                now_s=3.0 + i * 0.31,
+                now_s=6.0 + i * 0.31,
                 osc_bridge=bridge,
             )
         arp_notes = [m[1][0] for m in fake.messages if m[0] == "/synth/arp_note"]  # type: ignore[index]
@@ -302,7 +370,7 @@ class SongbookTests(unittest.TestCase):
                 midi_notes=chord_d,
                 mode="classic_arp",
                 bpm=72,
-                now_s=6.0 + i * 0.43,
+                now_s=9.0 + i * 0.43,
                 osc_bridge=bridge,
                 canon_motif_step=0,
                 key_index=parse_key_index("D"),
@@ -315,9 +383,9 @@ class SongbookTests(unittest.TestCase):
 
         # 4. Mute stops immediately with /synth/chord [] and emits zero stray notes afterward
         fake.messages.clear()
-        ge.tick(midi_notes=(), mode="classic_arp", bpm=72, now_s=8.0, osc_bridge=bridge)
+        ge.tick(midi_notes=(), mode="classic_arp", bpm=72, now_s=11.0, osc_bridge=bridge)
         self.assertEqual(fake.messages, [("/synth/chord", [])])
-        ge.tick(midi_notes=(), mode="classic_arp", bpm=72, now_s=8.5, osc_bridge=bridge)
+        ge.tick(midi_notes=(), mode="classic_arp", bpm=72, now_s=11.5, osc_bridge=bridge)
         self.assertEqual(fake.messages, [("/synth/chord", [])])
 
 

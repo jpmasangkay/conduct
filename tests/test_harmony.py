@@ -25,6 +25,7 @@ from vision.harmony import (  # noqa: E402
     build_theremin_scale_rail,
     build_voiced_chord,
     compute_theremin_state,
+    diatonic_scale_chord_labels,
     discover_soundfont_files,
     format_soundfont_hud_label,
     parse_key_index,
@@ -375,11 +376,11 @@ class HarmonyAndOscTests(unittest.TestCase):
             aspect_ratio=ASPECT,
         )
 
-        # Drive volume low with right hand near bottom of screen -> clamped cleanly to forgiving 0.35 floor
+        # Drive volume low with right hand near bottom of screen -> expressive 0.08 floor
         for t in (0.0, 50.0, 110.0):
             s = stab.update(left_i, quiet_right, now_ms=t)
-        self.assertGreaterEqual(s.volume, 0.35)
-        self.assertLessEqual(s.volume, 0.42)
+        self.assertGreaterEqual(s.volume, 0.08)
+        self.assertLessEqual(s.volume, 0.14)
         self.assertEqual(s.voicing, "1st Inv")
 
         # Toggle 1-Hand Mode -> immediate audible fallback (0.75) + Root triad
@@ -405,6 +406,53 @@ class HarmonyAndOscTests(unittest.TestCase):
         # Subsequent mute MUST emit /synth/chord [] to clear active arp/companion gates!
         self.assertTrue(bridge.send_chord(()))
         self.assertEqual(fake.messages[-1], ("/synth/chord", []))
+
+    def test_accidental_shift_and_dynamic_key_chord_labels(self) -> None:
+        c_idx = parse_key_index("C")
+        iv_nat = build_voiced_chord(
+            key_index=c_idx, degree="IV", quality="Major", voicing="Root", accidental_shift=0
+        )
+        iv_sharp = build_voiced_chord(
+            key_index=c_idx, degree="IV", quality="Major", voicing="Root", accidental_shift=+1
+        )
+        self.assertEqual(iv_sharp.chord_symbol, "F#")
+        self.assertEqual(iv_sharp.accidental_shift, +1)
+        self.assertEqual(
+            iv_sharp.midi_notes,
+            tuple(n + 1 for n in iv_nat.midi_notes),
+        )
+
+        vii_flat = build_voiced_chord(
+            key_index=c_idx, degree="VII", quality="Major", voicing="Root", accidental_shift=-1
+        )
+        self.assertEqual(vii_flat.chord_symbol, "Bb")
+        self.assertEqual(vii_flat.accidental_shift, -1)
+        self.assertEqual(vii_flat.midi_notes[0] % 12, 10)  # Bb
+
+        # Dynamic side-guide chord names across keys C, A, F, D
+        c_lbls = diatonic_scale_chord_labels(parse_key_index("C"), diatonic_lock=True)
+        self.assertEqual(
+            [c_lbls[d] for d in ("I", "II", "III", "IV", "V", "VI", "VII")],
+            ["C", "Dm", "Em", "F", "G", "Am", "B\u00b0"],
+        )
+        a_lbls = diatonic_scale_chord_labels(parse_key_index("A"), diatonic_lock=True)
+        self.assertEqual(
+            [a_lbls[d] for d in ("I", "II", "III", "IV", "V", "VI", "VII")],
+            ["A", "Bm", "C#m", "D", "E", "F#m", "G#\u00b0"],
+        )
+        f_lbls = diatonic_scale_chord_labels(parse_key_index("F"), diatonic_lock=True)
+        self.assertEqual(
+            [f_lbls[d] for d in ("I", "II", "III", "IV", "V", "VI", "VII")],
+            ["F", "Gm", "Am", "Bb", "C", "Dm", "E\u00b0"],
+        )
+        d_lbls = diatonic_scale_chord_labels(parse_key_index("D"), diatonic_lock=True)
+        self.assertEqual(
+            [d_lbls[d] for d in ("I", "II", "III", "IV", "V", "VI", "VII")],
+            ["D", "Em", "F#m", "G", "A", "Bm", "C#\u00b0"],
+        )
+        # Free-tilt mode displays clean root names without fixed m/° suffixes
+        a_free = diatonic_scale_chord_labels(parse_key_index("A"), diatonic_lock=False)
+        self.assertEqual(a_free["VI"], "F#")
 
 
 if __name__ == "__main__":
