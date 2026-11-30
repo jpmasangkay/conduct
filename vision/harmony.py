@@ -71,12 +71,14 @@ DEGREE_SEMITONES: dict[ScaleDegree, int] = {
     "VII": 11,
 }
 
-# 5 GM presets matching audio-engine/src/engine.rs
+# 7 GM presets matching audio-engine/src/engine.rs
 PRESET_NAMES: tuple[str, ...] = (
     "Warm Synth",
+    "Electric Piano",
+    "Clean Guitar",
+    "Strings",
     "Bright Synth",
     "Retro Synth",
-    "Strings",
     "Horns",
 )
 
@@ -308,9 +310,11 @@ class SynthOscBridge:
         return self._last_notes
 
     def send_preset(self, preset_index: int) -> bool:
-        """Send `/synth/preset` (`0..=4`) only when changed."""
+        """Send `/synth/preset` (`0..=6`) only when changed."""
         if not (0 <= preset_index < len(PRESET_NAMES)):
-            raise ValueError(f"preset_index {preset_index} out of range 0..4")
+            raise ValueError(
+                f"preset_index {preset_index} out of range 0..{len(PRESET_NAMES) - 1}"
+            )
         if self._closed or preset_index == self._last_preset:
             return False
         self._sender.send_message("/synth/preset", int(preset_index))

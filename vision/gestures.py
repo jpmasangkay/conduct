@@ -1,37 +1,43 @@
 #!/usr/bin/env python3
-"""Phase 3: Two-Handed Gesture & Chord Classifier (OpenCV + MediaPipe Tasks).
+"""Two-Handed Webcam Chord Gesture Synth — Vision Pipeline & Live Instrument App.
 
-Uses `mediapipe.tasks.python.vision.HandLandmarker` in `VIDEO` mode (never the
-deprecated `mediapipe.solutions` API) with:
-  - Horizontal mirror flip (`cv2.flip(frame, 1)`) and distortion-free 16:9 cover crop.
-  - Scale-invariant, aspect-corrected 21-landmark finger & thumb classification.
-  - Left hand -> Scale degree (`Mute`, `I`..`VII`) + wrist-tilt `Major` / `Minor`
-    (with optional diatonic lock toggle `d`).
-  - Right hand -> Voicing (`Root`, `1st Inv`, `7th`, `Dom7/Dim7`), thumb `-8ve`
-    toggle, EMA-smoothed Y-height volume, and EMA-smoothed wrist-tilt filter.
-  - 3-frame state debouncing + 120 ms hand-loss grace period before muting.
+Phase 5 architecture:
+  - Decoupled 3-stage pipeline for smooth 30-60+ FPS UI & waveform rendering:
+      1. `LatestFrameGrabber` thread (`CAP_DSHOW` MJPG + automatic high-FPS fallback).
+      2. `HandTrackingWorker` thread (`HandLandmarker` `VIDEO` mode at `480x270` RGB).
+      3. Main ~60 FPS OpenCV + Pillow HUD loop (`vision/hud.py`) + `/vis/wave` listener.
+  - Beginner-friendly defaults: Diatonic In-Key Lock ON, Fixed Volume (`0.95`) ON,
+    forgiving `0.35..1.0` dynamic Hand-Y volume range, clickable corner controls,
+    and zero console/debug clutter unless `--debug` is passed (`i` toggles compact stats).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
 import sys
+import threading
 import time
-from typing import Literal, Sequence
+from typing import Iterator, Literal, Sequence
 
-import cv2
-import mediapipe as mp
-from mediapipe.tasks.python import BaseOptions
-from mediapipe.tasks.python.vision import (
+# Silence C++ TensorFlow Lite / MediaPipe / absl stderr chatter before importing mediapipe
+os.environ.setdefault("GLOG_minloglevel", "2")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("ABSL_MIN_LOG_LEVEL", "2")
+
+import cv2  # noqa: E402
+import mediapipe as mp  # noqa: E402
+from mediapipe.tasks.python import BaseOptions  # noqa: E402
+from mediapipe.tasks.python.vision import (  # noqa: E402
     HandLandmarker,
     HandLandmarkerOptions,
     RunningMode,
 )
-import numpy as np
+import numpy as np  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -43,12 +49,15 @@ MAX_DETECTED_HANDS: int = 2
 DEFAULT_DEBOUNCE_FRAMES: int = 3
 DEFAULT_GRACE_PERIOD_MS: float = 120.0  # Within 80..150 ms specification
 EMA_SMOOTH_ALPHA: float = 0.22
-DEFAULT_FIXED_VOLUME: float = 0.80
-DEFAULT_FIXED_FILTER: float = 0.65
-CONSOLE_HEARTBEAT_S: float = 0.35
+DEFAULT_FIXED_VOLUME: float = 0.75
+VOLUME_STEP: float = 0.05
+DEFAULT_DYNAMIC_VOLUME_FLOOR: float = 0.35
+DEFAULT_FIXED_FILTER: float = 0.68
+CONSOLE_HEARTBEAT_S: float = 0.40
 MAX_CLI_CAMERA_INDEX: int = 16
-DEFAULT_INFER_WIDTH: int = 640
+DEFAULT_INFER_WIDTH: int = 384
 DEFAULT_TARGET_FPS: int = 30
+TARGET_UI_FPS: float = 60.0
 
 ScaleDegree = Literal["I", "II", "III", "IV", "V", "VI", "VII"]
 ChordQuality = Literal["Major", "Minor"]
@@ -56,6 +65,39 @@ VoicingKind = Literal["Root", "1st Inv", "7th", "Dom7/Dim7"]
 HandSide = Literal["Left", "Right"]
 
 DIATONIC_MAJOR_DEGREES: frozenset[str] = frozenset({"I", "IV", "V"})
+
+
+@contextlib.contextmanager
+def _maybe_silence_c_stderr(enabled: bool) -> Iterator[None]:
+    """Suppress C++ native TFLite/MediaPipe init warnings on fd 2 unless `--debug` or `--noconsole`."""
+    if not enabled or getattr(sys, "frozen", False):
+        yield
+        return
+    saved_fd: int | None = None
+    devnull_fd: int | None = None
+    try:
+        saved_fd = os.dup(2)
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, 2)
+    except OSError:
+        saved_fd = None
+    try:
+        yield
+    finally:
+        if saved_fd is not None:
+            try:
+                os.dup2(saved_fd, 2)
+            except OSError:
+                pass
+            try:
+                os.close(saved_fd)
+            except OSError:
+                pass
+        if devnull_fd is not None:
+            try:
+                os.close(devnull_fd)
+            except OSError:
+                pass
 
 
 @dataclass(frozen=True)
@@ -97,16 +139,16 @@ class FingerFlags:
 class LeftHandReading:
     degree: ScaleDegree | None  # None => Fist / Mute
     quality: ChordQuality
-    tilt_deg: float  # Positive = inward (toward body center), Negative = outward
+    tilt_deg: float
     fingers: FingerFlags
     landmarks: tuple[Point2D, ...]
 
 
 @dataclass(frozen=True)
 class RightHandReading:
-    voicing: VoicingKind | None  # None when 0 non-thumb fingers extended
+    voicing: VoicingKind | None
     octave_shift: int  # -1 when thumb extended, 0 when tucked
-    raw_volume: float  # 0.0..=1.0 from palm Y height
+    raw_volume: float  # 0.0..=1.0 raw sensor height
     raw_filter: float  # 0.0..=1.0 from wrist tilt
     tilt_deg: float
     palm_y: float
@@ -159,17 +201,26 @@ def clamp_unit(val: float) -> float:
 
 
 def resolve_model_path(explicit: Path | None = None) -> Path:
-    """Locate `assets/hand_landmarker.task` from either repo root or `vision/`."""
+    """Locate `assets/hand_landmarker.task` in dev mode or packaged PyInstaller frozen mode."""
     if explicit is not None:
         if explicit.is_file():
             return explicit.resolve()
         raise FileNotFoundError(f"Explicit model file not found: {explicit}")
 
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        meipass = Path(getattr(sys, "_MEIPASS", exe_dir)).resolve()
+        candidates.append(exe_dir / "assets" / "hand_landmarker.task")
+        candidates.append(meipass / "assets" / "hand_landmarker.task")
+
     script_repo_root = Path(__file__).resolve().parent.parent
-    candidates = (
-        Path("assets/hand_landmarker.task"),
-        Path("../assets/hand_landmarker.task"),
-        script_repo_root / "assets" / "hand_landmarker.task",
+    candidates.extend(
+        (
+            Path("assets/hand_landmarker.task"),
+            Path("../assets/hand_landmarker.task"),
+            script_repo_root / "assets" / "hand_landmarker.task",
+        )
     )
     for candidate in candidates:
         if candidate.is_file():
@@ -177,7 +228,7 @@ def resolve_model_path(explicit: Path | None = None) -> Path:
 
     raise FileNotFoundError(
         "Could not locate assets/hand_landmarker.task. "
-        "Run `python3.11 scripts/fetch_assets.py` first."
+        "Ensure the `assets/` folder is present or run `python3.11 scripts/fetch_assets.py`."
     )
 
 
@@ -210,7 +261,6 @@ def cover_crop_bgr(
 
 
 def _metric_xy(pt: Point2D, aspect_w_over_h: float) -> tuple[float, float]:
-    """Convert normalized `[0..1]` coordinates into isotropic aspect-corrected 2D space."""
     return (pt.x * aspect_w_over_h, pt.y)
 
 
@@ -225,7 +275,6 @@ def _cos_bend_angle(
     p1: tuple[float, float],
     p2: tuple[float, float],
 ) -> float:
-    """Cosine of angle between segment `p0->p1` and segment `p1->p2` (`1.0` = straight)."""
     v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
     v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
     n1 = math.hypot(v1x, v1y)
@@ -277,9 +326,6 @@ def detect_extended_fingers(
             and cos_dip > 0.15
         )
 
-    # Scale-invariant thumb extension:
-    # Compare thumb-tip (4) distance to pinky MCP (17), index MCP (5), and middle MCP (9)
-    # normalized by palm_width, plus outward progression beyond thumb IP (3) and IP straightness.
     thumb_mcp = pts[2]
     thumb_ip = pts[3]
     thumb_tip = pts[4]
@@ -311,15 +357,11 @@ def compute_wrist_tilt_deg(
     landmarks: Sequence[Point2D],
     aspect_ratio: float = 16.0 / 9.0,
 ) -> float:
-    """Signed angle (degrees) from vertical of vector `wrist[0] -> middle_mcp[9]` in mirrored screen space.
-
-    `0°` = straight up (`-Y`), `+deg` = tilted right (`+X`), `-deg` = tilted left (`-X`).
-    """
     assert len(landmarks) == NUM_HAND_LANDMARKS
     w_x, w_y = _metric_xy(landmarks[0], aspect_ratio)
     m_x, m_y = _metric_xy(landmarks[9], aspect_ratio)
     dx = m_x - w_x
-    dy_up = w_y - m_y  # Positive when fingers point upward in image
+    dy_up = w_y - m_y
     return math.degrees(math.atan2(dx, max(1e-5, dy_up)))
 
 
@@ -333,7 +375,6 @@ def classify_left_hand(
     """Classify Left Hand into scale degree (`Mute` or `I`..`VII`) and `Major`/`Minor`."""
     fingers = detect_extended_fingers(landmarks, aspect_ratio)
 
-    # Check dedicated rock/ILY shapes BEFORE generic finger counts!
     degree: ScaleDegree | None
     if (
         fingers.index
@@ -357,9 +398,6 @@ def classify_left_hand(
         else:
             degree = "V"
 
-    # For physical Left hand on the left of the mirrored image:
-    # +screen_tilt_deg = inward tilt (toward body center) -> Major
-    # -screen_tilt_deg = outward tilt (away from body)    -> Minor
     inward_tilt_deg = compute_wrist_tilt_deg(landmarks, aspect_ratio)
 
     if diatonic_lock and degree is not None:
@@ -367,8 +405,6 @@ def classify_left_hand(
             "Major" if degree in DIATONIC_MAJOR_DEGREES else "Minor"
         )
     else:
-        # Hysteresis around -7° so a relaxed upright/inward forearm stays Major
-        # and a deliberate outward tilt (< -9°) switches cleanly to Minor without chatter.
         if prev_quality == "Major":
             quality = "Minor" if inward_tilt_deg < -9.0 else "Major"
         else:
@@ -388,7 +424,7 @@ def classify_right_hand(
     *,
     aspect_ratio: float = 16.0 / 9.0,
 ) -> RightHandReading:
-    """Classify Right Hand into voicing, `-8ve` thumb shift, normalized Y volume, and tilt filter."""
+    """Classify Right Hand into voicing, `-8ve` thumb shift, normalized Y height, and tilt filter."""
     fingers = detect_extended_fingers(landmarks, aspect_ratio)
     non_thumb = fingers.non_thumb_count
 
@@ -406,12 +442,10 @@ def classify_right_hand(
 
     octave_shift = -1 if fingers.thumb else 0
 
-    # Palm center Y from wrist + MCP knuckles (0 = top of screen = loud, 1 = bottom = quiet)
     palm_indices = (0, 5, 9, 13, 17)
     palm_y = sum(landmarks[i].y for i in palm_indices) / len(palm_indices)
     raw_volume = clamp_unit((0.82 - palm_y) / (0.82 - 0.18))
 
-    # Right wrist screen tilt: inward (-32°) -> closed warm 0.0, outward (+32°) -> bright 1.0
     screen_tilt_deg = compute_wrist_tilt_deg(landmarks, aspect_ratio)
     raw_filter = clamp_unit((screen_tilt_deg + 32.0) / 64.0)
 
@@ -433,14 +467,7 @@ def assign_mirrored_hands(
     *,
     swap_hands: bool = False,
 ) -> dict[HandSide, tuple[Point2D, ...]]:
-    """Map `HandLandmarker` detections on a horizontally mirrored frame to physical `Left` and `Right` hands.
-
-    Empirical MediaPipe Tasks invariant: `HandLandmarker` classifies unmirrored anatomical handedness,
-    so on a `cv2.flip(frame, 1)` mirrored frame:
-      - MediaPipe `"Right"` -> user's physical `"Left"` hand (left side of mirrored screen)
-      - MediaPipe `"Left"`  -> user's physical `"Right"` hand (right side of mirrored screen)
-    If two hands are detected with identical category labels, disambiguates deterministically by palm X.
-    """
+    """Map `HandLandmarker` detections on a mirrored frame to physical `Left` and `Right` hands."""
     count = min(MAX_DETECTED_HANDS, len(raw_categories), len(hand_landmarks_list))
     if count == 0:
         return {}
@@ -464,7 +491,6 @@ def assign_mirrored_hands(
         side, _, lms = parsed[0]
         return {side: lms}
 
-    # Two hands: if labels collide (or spatially cross significantly), disambiguate by mirrored X!
     (s0, x0, lms0), (s1, x1, lms1) = parsed[0], parsed[1]
     if s0 == s1:
         if x0 <= x1:
@@ -487,7 +513,7 @@ class _ChordCandidate:
 
 
 class GestureStabilizer:
-    """Deterministic 3-frame chord debouncer, hand-loss grace timer, and EMA expression smoother."""
+    """Deterministic 3-frame chord debouncer, hand-loss grace timer, and forgiving expression smoother."""
 
     def __init__(
         self,
@@ -495,16 +521,17 @@ class GestureStabilizer:
         debounce_frames: int = DEFAULT_DEBOUNCE_FRAMES,
         grace_period_ms: float = DEFAULT_GRACE_PERIOD_MS,
         ema_alpha: float = EMA_SMOOTH_ALPHA,
+        dynamic_volume_floor: float = DEFAULT_DYNAMIC_VOLUME_FLOOR,
     ) -> None:
         assert debounce_frames >= 1
-        assert 80.0 <= grace_period_ms <= 150.0, (
-            f"grace_period_ms ({grace_period_ms}) must be within 80..=150 ms"
-        )
+        assert 80.0 <= grace_period_ms <= 150.0
         assert 0.0 < ema_alpha <= 1.0
+        assert 0.0 <= dynamic_volume_floor <= 0.90
 
         self.debounce_frames = debounce_frames
         self.grace_period_ms = grace_period_ms
         self.ema_alpha = ema_alpha
+        self.dynamic_volume_floor = dynamic_volume_floor
 
         self._stable = _ChordCandidate(
             degree=None, quality="Major", voicing="Root", octave_shift=0
@@ -536,7 +563,6 @@ class GestureStabilizer:
         filter_dynamic: bool = True,
         left_hand_only: bool = False,
     ) -> StabilizedGestureState:
-        # 1. Right-hand expression & voicing tracking
         if right is not None and not left_hand_only:
             self._last_right_seen_ms = now_ms
             if right.voicing is not None:
@@ -544,12 +570,16 @@ class GestureStabilizer:
             self._last_right_octave = right.octave_shift
 
             if volume_dynamic:
+                # Map comfortable chest-to-head range into [dynamic_volume_floor .. 1.0]
+                mapped_vol = self.dynamic_volume_floor + (
+                    1.0 - self.dynamic_volume_floor
+                ) * clamp_unit(right.raw_volume)
                 if not self._volume_initialized:
-                    self._smoothed_volume = right.raw_volume
+                    self._smoothed_volume = mapped_vol
                     self._volume_initialized = True
                 else:
                     self._smoothed_volume += self.ema_alpha * (
-                        right.raw_volume - self._smoothed_volume
+                        mapped_vol - self._smoothed_volume
                     )
 
             if filter_dynamic:
@@ -571,8 +601,6 @@ class GestureStabilizer:
             self._volume_initialized = False
             self._filter_initialized = False
         else:
-            # Right hand absent: hold last right voicing within grace window, else Root base octave
-            # and smoothly glide dynamic volume/filter back to audible defaults (0.80 / 0.65).
             if (
                 self._last_right_seen_ms is not None
                 and (now_ms - self._last_right_seen_ms) <= self.grace_period_ms
@@ -596,7 +624,6 @@ class GestureStabilizer:
         if not filter_dynamic:
             self._smoothed_filter = DEFAULT_FIXED_FILTER
 
-        # 2. Left-hand degree + grace period + 3-frame debounce
         in_grace = False
         if left is not None:
             self._last_left_seen_ms = now_ms
@@ -613,10 +640,8 @@ class GestureStabilizer:
                 and self._last_left_seen_ms is not None
                 and (now_ms - self._last_left_seen_ms) < self.grace_period_ms
             ):
-                # Hold active chord through brief tracking dropouts (< 120 ms)
                 in_grace = True
             else:
-                # Grace window expired -> mute immediately and reset streak
                 self._stable = _ChordCandidate(
                     degree=None,
                     quality=self._stable.quality,
@@ -654,188 +679,280 @@ class GestureStabilizer:
             self._stable = candidate
 
 
+def _probe_capture_fps(cap: cv2.VideoCapture, sample_frames: int = 5) -> float:
+    """Measure real frame delivery rate over a short warmup burst."""
+    ok, _ = cap.read()
+    if not ok:
+        return 0.0
+    t_start = time.perf_counter()
+    got = 0
+    for _ in range(sample_frames):
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            break
+        got += 1
+    elapsed = max(1e-3, time.perf_counter() - t_start)
+    return got / elapsed
+
+
 def open_webcam(
     camera_index: int,
     req_width: int,
     req_height: int,
     req_fps: int = DEFAULT_TARGET_FPS,
 ) -> cv2.VideoCapture:
-    """Open webcam preferring DirectShow (`cv2.CAP_DSHOW`) + MJPG 30 FPS on Windows."""
+    """Open webcam at 25-30+ FPS: tries `CAP_DSHOW` MJPG 720p, falls back to 640x480@30 or `CAP_MSMF` if capped < 20 FPS."""
     assert 0 <= camera_index <= MAX_CLI_CAMERA_INDEX
+    mjpg = float(cv2.VideoWriter_fourcc(*"MJPG"))
 
-    cap: cv2.VideoCapture | None = None
-    if os.name == "nt" and hasattr(cv2, "CAP_DSHOW"):
-        dshow_cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-        if dshow_cap.isOpened():
-            cap = dshow_cap
-        else:
-            dshow_cap.release()
+    attempts: list[tuple[str, int | None, int, int]] = []
+    if os.name == "nt":
+        if hasattr(cv2, "CAP_DSHOW"):
+            attempts.append(("DSHOW-720p", cv2.CAP_DSHOW, req_width, req_height))
+            attempts.append(("DSHOW-480p", cv2.CAP_DSHOW, 640, 480))
+        if hasattr(cv2, "CAP_MSMF"):
+            attempts.append(("MSMF-720p", cv2.CAP_MSMF, req_width, req_height))
+    attempts.append(("DEFAULT", None, req_width, req_height))
 
-    if cap is None:
-        fallback_cap = cv2.VideoCapture(camera_index)
-        if fallback_cap.isOpened():
-            cap = fallback_cap
-        else:
-            fallback_cap.release()
+    best_cap: cv2.VideoCapture | None = None
+    best_fps: float = -1.0
 
-    if cap is None:
-        raise RuntimeError(
-            f"Could not open webcam index {camera_index}. "
-            "Check camera permissions or try `--camera 1`."
+    for _label, backend, w, h in attempts:
+        cap = (
+            cv2.VideoCapture(camera_index, backend)
+            if backend is not None
+            else cv2.VideoCapture(camera_index)
         )
-
-    # Request MJPG before resolution/FPS so DirectShow unlocks full-rate 720p@30fps USB modes
-    mjpg_fourcc = cv2.VideoWriter_fourcc(*"MJPG")
-    cap.set(cv2.CAP_PROP_FOURCC, float(mjpg_fourcc))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(req_width))
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(req_height))
-    cap.set(cv2.CAP_PROP_FPS, float(req_fps))
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
-    return cap
-
-
-def _draw_phase4_hud(
-    canvas: np.ndarray,
-    *,
-    left: LeftHandReading | None,
-    right: RightHandReading | None,
-    state: StabilizedGestureState,
-    key_name: str,
-    preset_index: int,
-    preset_name: str,
-    chord_symbol: str,
-    midi_notes: tuple[int, ...],
-    fps: float,
-    left_hand_only: bool,
-    diatonic_lock: bool,
-    vol_dynamic: bool,
-    flt_dynamic: bool,
-    swap_hands: bool,
-) -> None:
-    """Phase 4 verification overlay: landmark dots + live harmony & OSC telemetry."""
-    h, w = canvas.shape[:2]
-
-    for reading, core_bgr, halo_bgr in (
-        (left, (180, 235, 255), (70, 145, 210)),
-        (right, (255, 235, 190), (190, 140, 75)),
-    ):
-        if reading is None:
+        if not cap.isOpened():
+            cap.release()
             continue
-        pts_px = [
-            (
-                max(0, min(w - 1, int(round(lm.x * w)))),
-                max(0, min(h - 1, int(round(lm.y * h)))),
-            )
-            for lm in reading.landmarks
-        ]
-        cv2.line(canvas, pts_px[0], pts_px[9], halo_bgr, 1, cv2.LINE_AA)
-        for px, py in pts_px:
-            cv2.circle(canvas, (px, py), 6, halo_bgr, 1, cv2.LINE_AA)
-            cv2.circle(canvas, (px, py), 3, core_bgr, -1, cv2.LINE_AA)
 
-    banner_h = 108
-    overlay = canvas[:banner_h, :].copy()
-    cv2.rectangle(overlay, (0, 0), (w, banner_h), (18, 18, 24), -1)
-    cv2.addWeighted(overlay, 0.78, canvas[:banner_h, :], 0.22, 0.0, canvas[:banner_h, :])
+        cap.set(cv2.CAP_PROP_FOURCC, mjpg)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(w))
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(h))
+        cap.set(cv2.CAP_PROP_FPS, float(req_fps))
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
 
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    mode_label = "1-Hand" if left_hand_only else "2-Hand"
-    cv2.putText(
-        canvas,
-        f"Key: {key_name:<2} ([/]) | Preset {preset_index + 1}: {preset_name:<12} (1-5) "
-        f"| Mode: {mode_label} (m) | FPS: {fps:4.1f}",
-        (16, 26),
-        font,
-        0.56,
-        (140, 225, 255),
-        1,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        canvas,
-        f"[d] Diatonic={'LOCK' if diatonic_lock else 'FREE'} "
-        f"| [v] Vol={'DYN' if vol_dynamic else 'FIX'} ({state.volume:.2f}) "
-        f"| [f] Flt={'DYN' if flt_dynamic else 'FIX'} ({state.filter_cutoff:.2f}) "
-        f"| [h] Swap={swap_hands} | [q/Esc] Quit",
-        (16, 52),
-        font,
-        0.50,
-        (205, 210, 220),
-        1,
-        cv2.LINE_AA,
+        measured_fps = _probe_capture_fps(cap, sample_frames=4)
+        if measured_fps >= 20.0:
+            if best_cap is not None:
+                best_cap.release()
+            return cap
+
+        if measured_fps > best_fps:
+            if best_cap is not None:
+                best_cap.release()
+            best_cap = cap
+            best_fps = measured_fps
+        else:
+            cap.release()
+
+    if best_cap is not None and best_fps > 0.0:
+        return best_cap
+
+    raise RuntimeError(
+        f"Could not open webcam index {camera_index}. "
+        "Check camera permissions or try `--camera 1`."
     )
 
-    left_txt = (
-        f"LEFT: {left.degree or 'Mute':<4} {left.quality:<5} "
-        f"({left.fingers.compact_str()}, {left.tilt_deg:+4.0f}d)"
-        if left is not None
-        else ("LEFT: [grace hold]" if state.in_grace_period else "LEFT: [none]")
-    )
-    right_txt = (
-        "RIGHT: [1-Hand Mode: fixed Root Triad]"
-        if left_hand_only
-        else (
-            f"RIGHT: {right.voicing or 'Hold':<9} {'-8ve' if right.octave_shift < 0 else 'Base':<4} "
-            f"({right.fingers.compact_str()}, y={right.palm_y:.2f}, {right.tilt_deg:+4.0f}d)"
-            if right is not None
-            else "RIGHT: [none -> Root fallback]"
+
+class LatestFrameGrabber:
+    """Dedicated webcam reader thread keeping ONLY the latest mirrored + cover-cropped frame."""
+
+    def __init__(
+        self, cap: cv2.VideoCapture, target_w: int, target_h: int
+    ) -> None:
+        self._cap = cap
+        self._target_w = target_w
+        self._target_h = target_h
+        self._lock = threading.Lock()
+        self._new_frame_event = threading.Event()
+        self._stop_event = threading.Event()
+
+        self._latest_bgr: np.ndarray | None = None
+        self._frame_seq: int = 0
+        self._capture_fps: float = 30.0
+        self._failed: bool = False
+
+        self._thread = threading.Thread(
+            target=self._run, name="webcam-capture", daemon=True
         )
-    )
-    cv2.putText(
-        canvas,
-        f"{left_txt}   |   {right_txt}",
-        (16, 80),
-        font,
-        0.52,
-        (235, 225, 185),
-        1,
-        cv2.LINE_AA,
-    )
-    notes_str = ",".join(str(n) for n in midi_notes) if midi_notes else "mute"
-    cv2.putText(
-        canvas,
-        f"OSC -> 127.0.0.1:9000 | Chord: {chord_symbol:<8} MIDI: [{notes_str}]",
-        (16, 101),
-        font,
-        0.48,
-        (170, 235, 185),
-        1,
-        cv2.LINE_AA,
-    )
 
-    # Bottom centered debounced chord readout pill
-    readout = (
-        f"{state.summary_text()}  [{chord_symbol}]"
-        if state.degree is not None
-        else "MUTED"
-    )
-    (tw, th), _ = cv2.getTextSize(readout, font, 0.90, 2)
-    bx0 = max(12, (w - tw) // 2 - 22)
-    bx1 = min(w - 12, (w + tw) // 2 + 22)
-    by0 = h - th - 42
-    by1 = h - 14
-    pill = canvas[by0:by1, bx0:bx1].copy()
-    cv2.rectangle(pill, (0, 0), (bx1 - bx0, by1 - by0), (18, 18, 26), -1)
-    cv2.addWeighted(pill, 0.78, canvas[by0:by1, bx0:bx1], 0.22, 0.0, canvas[by0:by1, bx0:bx1])
+    def start(self) -> None:
+        self._thread.start()
 
-    color = (120, 215, 255) if state.quality == "Major" else (180, 165, 235)
-    if state.degree is None:
-        color = (145, 145, 155)
-    cv2.putText(
-        canvas,
-        readout,
-        ((w - tw) // 2, h - 26),
-        font,
-        0.90,
-        color,
-        2,
-        cv2.LINE_AA,
-    )
+    def _run(self) -> None:
+        prev_t = time.perf_counter()
+        # Bounded loop (~46h at 60 fps)
+        for _ in range(10_000_000):
+            if self._stop_event.is_set():
+                break
+            ok, raw = self._cap.read()
+            if not ok or raw is None:
+                with self._lock:
+                    self._failed = True
+                self._new_frame_event.set()
+                break
+
+            now_t = time.perf_counter()
+            dt = max(1e-4, now_t - prev_t)
+            prev_t = now_t
+
+            mirrored = cv2.flip(raw, 1)
+            cropped = cover_crop_bgr(mirrored, self._target_w, self._target_h)
+
+            with self._lock:
+                self._latest_bgr = cropped
+                self._frame_seq += 1
+                self._capture_fps = 0.88 * self._capture_fps + 0.12 * (1.0 / dt)
+            self._new_frame_event.set()
+
+    def wait_for_frame(self, timeout_s: float = 0.02) -> bool:
+        return self._new_frame_event.wait(timeout=timeout_s)
+
+    def snapshot(self) -> tuple[int, np.ndarray | None, float, bool]:
+        with self._lock:
+            return (
+                self._frame_seq,
+                self._latest_bgr,
+                self._capture_fps,
+                self._failed,
+            )
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._new_frame_event.set()
+        self._thread.join(timeout=1.5)
+        self._cap.release()
+
+
+class HandTrackingWorker:
+    """Dedicated background worker running `HandLandmarker` at `480x270` without blocking UI rendering."""
+
+    def __init__(
+        self,
+        *,
+        grabber: LatestFrameGrabber,
+        model_path: Path,
+        infer_w: int,
+        infer_h: int,
+        debug: bool = False,
+    ) -> None:
+        self._grabber = grabber
+        self._model_path = model_path
+        self._infer_w = infer_w
+        self._infer_h = infer_h
+        self._debug = debug
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._raw_cats: tuple[str, ...] = ()
+        self._lm_tuples: tuple[tuple[Point2D, ...], ...] = ()
+        self._infer_fps: float = 30.0
+        self._ready_event = threading.Event()
+        self._init_error: Exception | None = None
+
+        self._thread = threading.Thread(
+            target=self._run, name="hand-landmarker", daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+        self._ready_event.wait(timeout=10.0)
+        if self._init_error is not None:
+            raise RuntimeError(
+                f"HandLandmarker worker failed to initialize: {self._init_error}"
+            ) from self._init_error
+
+    def _run(self) -> None:
+        options = HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(self._model_path)),
+            running_mode=RunningMode.VIDEO,
+            num_hands=MAX_DETECTED_HANDS,
+            min_hand_detection_confidence=0.52,
+            min_hand_presence_confidence=0.52,
+            min_tracking_confidence=0.48,
+        )
+        try:
+            with _maybe_silence_c_stderr(not self._debug):
+                landmarker = HandLandmarker.create_from_options(options)
+        except Exception as exc:
+            self._init_error = exc
+            self._ready_event.set()
+            return
+
+        self._ready_event.set()
+        t0 = time.perf_counter()
+        last_ts_ms = 0
+        last_seq = -1
+        prev_infer_t = t0
+
+        try:
+            with landmarker:
+                for _ in range(10_000_000):
+                    if self._stop_event.is_set():
+                        break
+
+                    seq, frame_bgr, _, failed = self._grabber.snapshot()
+                    if failed:
+                        break
+                    if frame_bgr is None or seq == last_seq:
+                        time.sleep(0.004)
+                        continue
+                    last_seq = seq
+
+                    small_bgr = cv2.resize(
+                        frame_bgr,
+                        (self._infer_w, self._infer_h),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                    rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+                    now_p = time.perf_counter()
+                    elapsed_ms = int((now_p - t0) * 1000.0)
+                    ts_ms = max(last_ts_ms + 1, elapsed_ms)
+                    last_ts_ms = ts_ms
+
+                    result = landmarker.detect_for_video(mp_image, ts_ms)
+
+                    cats: list[str] = []
+                    lms_out: list[tuple[Point2D, ...]] = []
+                    for c_list, lm_list in zip(
+                        result.handedness, result.hand_landmarks
+                    ):
+                        if not c_list or len(lm_list) != NUM_HAND_LANDMARKS:
+                            continue
+                        cats.append(c_list[0].category_name)
+                        lms_out.append(
+                            tuple(Point2D(lm.x, lm.y, lm.z) for lm in lm_list)
+                        )
+
+                    done_t = time.perf_counter()
+                    dt = max(1e-4, done_t - prev_infer_t)
+                    prev_infer_t = done_t
+
+                    with self._lock:
+                        self._raw_cats = tuple(cats)
+                        self._lm_tuples = tuple(lms_out)
+                        self._infer_fps = 0.88 * self._infer_fps + 0.12 * (1.0 / dt)
+        finally:
+            pass
+
+    def latest_detections(
+        self,
+    ) -> tuple[tuple[str, ...], tuple[tuple[Point2D, ...], ...], float]:
+        with self._lock:
+            return (self._raw_cats, self._lm_tuples, self._infer_fps)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._thread.join(timeout=1.5)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Two-Handed Webcam Chord Gesture Synth (MediaPipe Tasks + OSC Bridge)."
+        description="Two-Handed Webcam Chord Gesture Synth (MediaPipe Tasks + OSC HUD)."
     )
     parser.add_argument(
         "--camera",
@@ -847,47 +964,73 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--width",
         type=int,
         default=1280,
-        help="Cover-cropped viewport width in pixels (default: 1280).",
+        help="Viewport width in pixels (default: 1280).",
     )
     parser.add_argument(
         "--height",
         type=int,
         default=720,
-        help="Cover-cropped viewport height in pixels (default: 720).",
+        help="Viewport height in pixels (default: 720).",
     )
     parser.add_argument(
         "--infer-width",
         type=int,
         default=DEFAULT_INFER_WIDTH,
-        help="Downscaled RGB width for HandLandmarker inference (default: 640).",
+        help="Downscaled RGB width for HandLandmarker worker (default: 384 -> 384x216).",
     )
     parser.add_argument(
         "--key",
         type=str,
         default="C",
-        help="Initial musical key C..B (default: C; cycle live with '[' and ']').",
+        help="Initial musical key C..B (default: C; cycle live with '[' / ']' or click Key pill).",
     )
     parser.add_argument(
         "--preset",
         type=int,
         default=0,
-        help="Initial synth preset index 0..4 (default: 0 Warm Synth; switch live with 1..5).",
+        help="Initial synth preset index 0..6 (default: 0 Warm Synth; switch with 1..7 or top-right bars).",
     )
     parser.add_argument(
         "--osc-port",
         type=int,
         default=9000,
-        help="Localhost UDP port for Rust audio-engine (default: 9000).",
+        help="Localhost UDP port for Rust audio-engine commands (default: 9000).",
+    )
+    parser.add_argument(
+        "--wave-port",
+        type=int,
+        default=9001,
+        help="Localhost UDP port for /vis/wave oscilloscope telemetry (default: 9001).",
     )
     parser.add_argument(
         "--no-osc",
         action="store_true",
-        help="Disable outbound UDP OSC streaming (vision-only dry mode).",
+        help="Disable outbound UDP OSC streaming (vision-only mode).",
     )
     parser.add_argument(
         "--one-hand",
         action="store_true",
-        help="Start in Left-Hand-Only mode (toggle live with 'm').",
+        help="Start in Left-Hand-Only mode (toggle live with 'm' or click Mode pill).",
+    )
+    parser.add_argument(
+        "--free-tilt",
+        action="store_true",
+        help="Start with free left-wrist Major/Minor tilt unlocked (default starts In-Key locked).",
+    )
+    parser.add_argument(
+        "--dynamic-vol",
+        action="store_true",
+        help="Start with Right-hand Y dynamic volume enabled (default starts Fixed at 0.95).",
+    )
+    parser.add_argument(
+        "--hide-guide",
+        action="store_true",
+        help="Start with the `?` Visual Gesture Guide closed.",
+    )
+    parser.add_argument(
+        "--swap-hands",
+        action="store_true",
+        help="Invert Left/Right hand mapping (toggle live with 'h').",
     )
     parser.add_argument(
         "--model",
@@ -896,25 +1039,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional explicit path to hand_landmarker.task.",
     )
     parser.add_argument(
-        "--diatonic-lock",
+        "--debug",
         action="store_true",
-        help="Start with diatonic Major/Minor scale lock enabled (toggle live with 'd').",
-    )
-    parser.add_argument(
-        "--swap-hands",
-        action="store_true",
-        help="Invert Left/Right hand mapping (useful if virtual webcam pre-mirrors frames; toggle with 'h').",
+        help="Print live chord/OSC console logs and show initial inspector stats.",
     )
     parser.add_argument(
         "--check-init",
         action="store_true",
-        help="Verify model loading, harmony engine, and HandLandmarker VIDEO initialization, then exit.",
+        help="Verify model loading, HUD sprites, and harmony engine without opening a webcam, then exit.",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    # Local import avoids circular module coupling when harmony imports gesture types
     from vision.harmony import (
         MUSICAL_KEYS,
         PRESET_NAMES,
@@ -923,6 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parse_key_index,
         step_key_index,
     )
+    from vision.hud import GestureSynthHud, HudUiState, WaveOscReceiver
 
     args = parse_args(argv)
     if not (0 <= args.camera <= MAX_CLI_CAMERA_INDEX):
@@ -935,48 +1073,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("[ERROR] --width/--height out of valid viewport bounds.", file=sys.stderr)
         return 1
     if not (160 <= args.infer_width <= args.width):
+        print("[ERROR] --infer-width must be between 160 and --width.", file=sys.stderr)
+        return 1
+    if not (0 <= args.preset < len(PRESET_NAMES)):
         print(
-            "[ERROR] --infer-width must be between 160 and --width.",
+            f"[ERROR] --preset must be within 0..={len(PRESET_NAMES) - 1}.",
             file=sys.stderr,
         )
         return 1
-    if not (0 <= args.preset < len(PRESET_NAMES)):
-        print("[ERROR] --preset must be within 0..=4.", file=sys.stderr)
-        return 1
-    if not (1 <= args.osc_port <= 65535):
-        print("[ERROR] --osc-port must be within 1..=65535.", file=sys.stderr)
+    if not (1 <= args.osc_port <= 65535 and 1 <= args.wave_port <= 65535):
+        print("[ERROR] UDP ports must be within 1..=65535.", file=sys.stderr)
         return 1
 
     try:
         key_index = parse_key_index(args.key)
-    except ValueError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        return 1
-
-    try:
         model_path = resolve_model_path(args.model)
-    except FileNotFoundError as exc:
+    except (ValueError, FileNotFoundError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
-
-    options = HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=str(model_path)),
-        running_mode=RunningMode.VIDEO,
-        num_hands=MAX_DETECTED_HANDS,
-        min_hand_detection_confidence=0.55,
-        min_hand_presence_confidence=0.55,
-        min_tracking_confidence=0.50,
-    )
 
     aspect_ratio = args.width / args.height
     infer_w = args.infer_width
     infer_h = max(120, int(round(infer_w / aspect_ratio)))
 
     if args.check_init:
-        with HandLandmarker.create_from_options(options) as landmarker:
-            dummy = np.zeros((infer_h, infer_w, 3), dtype=np.uint8)
-            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy)
-            _ = landmarker.detect_for_video(mp_img, 1)
+        options = HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(model_path)),
+            running_mode=RunningMode.VIDEO,
+            num_hands=MAX_DETECTED_HANDS,
+        )
+        with _maybe_silence_c_stderr(not args.debug):
+            with HandLandmarker.create_from_options(options) as landmarker:
+                dummy = np.zeros((infer_h, infer_w, 3), dtype=np.uint8)
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy)
+                _ = landmarker.detect_for_video(mp_img, 1)
+        hud = GestureSynthHud(width=args.width, height=args.height)
+        test_canvas = np.zeros((args.height, args.width, 3), dtype=np.uint8)
         sample_chord = build_voiced_chord(
             key_index=key_index,
             degree="III",
@@ -984,241 +1116,343 @@ def main(argv: Sequence[str] | None = None) -> int:
             voicing="1st Inv",
             octave_shift=-1,
         )
+        sample_state = StabilizedGestureState(
+            degree="III",
+            quality="Major",
+            voicing="1st Inv",
+            octave_shift=-1,
+            volume=0.95,
+            filter_cutoff=0.68,
+            left_present=True,
+            right_present=True,
+            in_grace_period=False,
+        )
+        hud.render_frame(
+            test_canvas,
+            hand_landmarks_by_side={},
+            state=sample_state,
+            voiced=sample_chord,
+            wave_samples=np.zeros(128, dtype=np.float32),
+            preset_index=0,
+            left_hand_only=False,
+            diatonic_lock=True,
+            vol_dynamic=False,
+            flt_dynamic=True,
+            ui=HudUiState(),
+            now_s=1.0,
+        )
         print(
-            f"[OK] HandLandmarker VIDEO ({infer_w}x{infer_h}) + Harmony ready | "
-            f"sample {sample_chord.key_name} III -> {sample_chord.subtitle} = {list(sample_chord.midi_notes)}"
+            f"[OK] Gesture Synth HUD ({args.width}x{args.height}) + Worker ({infer_w}x{infer_h}) ready."
         )
         return 0
 
     try:
         cap = open_webcam(args.camera, args.width, args.height)
     except RuntimeError as exc:
+        if getattr(sys, "frozen", False):
+            raise
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
+
+    grabber = LatestFrameGrabber(cap, args.width, args.height)
+    tracker = HandTrackingWorker(
+        grabber=grabber,
+        model_path=model_path,
+        infer_w=infer_w,
+        infer_h=infer_h,
+        debug=bool(args.debug),
+    )
 
     osc_bridge: SynthOscBridge | None = (
         None if args.no_osc else SynthOscBridge(port=args.osc_port)
     )
+    wave_receiver: WaveOscReceiver | None = None
+    if not args.no_osc:
+        try:
+            wave_receiver = WaveOscReceiver(port=args.wave_port)
+        except OSError as exc:
+            if args.debug:
+                print(
+                    f"[WARN] Could not bind /vis/wave port {args.wave_port} ({exc}); waveform idle.",
+                    file=sys.stderr,
+                )
 
-    window_title = "Gesture Synth - Phase 4 Live Chord Synth"
+    hud = GestureSynthHud(width=args.width, height=args.height)
+    ui_state = HudUiState(
+        show_guide=not bool(args.hide_guide),
+        show_inspector=bool(args.debug),
+        preset_banner_until=3.0,
+    )
     stabilizer = GestureStabilizer()
 
+    # Beginner-friendly defaults: In-Key lock ON + comfortable Fixed 75% volume ON!
     preset_index = int(args.preset)
+    master_volume = DEFAULT_FIXED_VOLUME
     left_hand_only = bool(args.one_hand)
-    diatonic_lock = bool(args.diatonic_lock)
-    vol_dynamic = True
+    diatonic_lock = not bool(args.free_tilt)
+    vol_dynamic = bool(args.dynamic_vol)
     flt_dynamic = True
     swap_hands = bool(args.swap_hands)
+    auto_dismiss_armed = ui_state.show_guide
+    first_chord_since: float | None = None
 
+    window_title = "Gesture Synth"
+    cv2.namedWindow(window_title, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(window_title, args.width, args.height)
+    cv2.setMouseCallback(window_title, ui_state.on_mouse)
+
+    display_buf = np.empty((args.height, args.width, 3), dtype=np.uint8)
     t0 = time.perf_counter()
-    last_ts_ms = 0
-    prev_frame_t = t0
-    fps_ema = 30.0
-
+    prev_ui_t = t0
+    render_fps = 60.0
+    min_frame_dt = 1.0 / TARGET_UI_FPS
     last_logged_notes: tuple[int, ...] | None = None
-    last_logged_vol = -1.0
-    last_logged_flt = -1.0
-    last_console_t = 0.0
+
+    def step_master_volume(delta: float, now_elapsed: float) -> None:
+        nonlocal master_volume
+        master_volume = round(clamp_unit(master_volume + delta) * 20.0) / 20.0
+        ui_state.volume_banner_until = now_elapsed + 1.8
 
     if osc_bridge is not None:
         osc_bridge.send_preset(preset_index)
         osc_bridge.update_expression(
-            volume=DEFAULT_FIXED_VOLUME,
+            volume=master_volume,
             filter_cutoff=DEFAULT_FIXED_FILTER,
             now_s=0.0,
         )
 
-    print(
-        f"Phase 4 Live Chord Synth active | camera={args.camera} | display={args.width}x{args.height} "
-        f"| infer={infer_w}x{infer_h} | OSC={'OFF' if osc_bridge is None else f'127.0.0.1:{args.osc_port}'}"
-    )
-    print(
-        "Shortcuts: [/] Key | [1-5] Preset | [m] 2-Hand/1-Hand | [d] Diatonic Lock | "
-        "[v] Vol | [f] Filter | [h] Swap | [q/Esc] Quit"
-    )
-
-    cv2.namedWindow(window_title, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(window_title, args.width, args.height)
-
     try:
-        with HandLandmarker.create_from_options(options) as landmarker:
-            for _ in range(10_000_000):
-                ok, raw_frame = cap.read()
-                if not ok or raw_frame is None:
-                    print("[WARN] Webcam frame read failed; exiting.", file=sys.stderr)
-                    break
+        grabber.start()
+        tracker.start()
 
-                now_perf = time.perf_counter()
-                elapsed_s = now_perf - t0
-                dt = max(1e-4, now_perf - prev_frame_t)
-                prev_frame_t = now_perf
-                fps_ema = 0.90 * fps_ema + 0.10 * (1.0 / dt)
+        for _ in range(10_000_000):
+            loop_start = time.perf_counter()
+            elapsed_s = loop_start - t0
+            dt_ui = max(1e-4, loop_start - prev_ui_t)
+            prev_ui_t = loop_start
+            render_fps = 0.90 * render_fps + 0.10 * (1.0 / dt_ui)
 
-                # 1. Mirror horizontally FIRST, cover-crop to full 1280x720 display,
-                #    and downscale to 640x360 RGB for low-latency MediaPipe inference.
-                mirrored = cv2.flip(raw_frame, 1)
-                cropped_bgr = cover_crop_bgr(mirrored, args.width, args.height)
-                if infer_w == args.width and infer_h == args.height:
-                    infer_bgr = cropped_bgr
-                else:
-                    infer_bgr = cv2.resize(
-                        cropped_bgr, (infer_w, infer_h), interpolation=cv2.INTER_AREA
-                    )
-                rgb_frame = cv2.cvtColor(infer_bgr, cv2.COLOR_BGR2RGB)
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            _, latest_bgr, capture_fps, cam_failed = grabber.snapshot()
+            if cam_failed:
+                print("[WARN] Webcam disconnected; closing Gesture Synth.", file=sys.stderr)
+                break
+            if latest_bgr is None:
+                grabber.wait_for_frame(timeout_s=0.02)
+                continue
 
-                # 2. Strictly monotonic integer millisecond timestamp for VIDEO mode
-                elapsed_ms = int(elapsed_s * 1000.0)
-                ts_ms = max(last_ts_ms + 1, elapsed_ms)
-                last_ts_ms = ts_ms
+            np.copyto(display_buf, latest_bgr)
+            canvas = display_buf
+            raw_cats, lm_tuples, infer_fps = tracker.latest_detections()
+            assigned = assign_mirrored_hands(
+                raw_cats, lm_tuples, swap_hands=swap_hands
+            )
 
-                result = landmarker.detect_for_video(mp_image, ts_ms)
-
-                raw_cats: list[str] = []
-                lm_tuples: list[tuple[Point2D, ...]] = []
-                for cats, lms in zip(result.handedness, result.hand_landmarks):
-                    if not cats or len(lms) != NUM_HAND_LANDMARKS:
-                        continue
-                    raw_cats.append(cats[0].category_name)
-                    lm_tuples.append(
-                        tuple(Point2D(lm.x, lm.y, lm.z) for lm in lms)
-                    )
-
-                assigned = assign_mirrored_hands(
-                    raw_cats, lm_tuples, swap_hands=swap_hands
-                )
-
-                left_reading = (
-                    classify_left_hand(
-                        assigned["Left"],
-                        aspect_ratio=aspect_ratio,
-                        diatonic_lock=diatonic_lock,
-                        prev_quality=stabilizer.last_quality,
-                    )
-                    if "Left" in assigned
-                    else None
-                )
-                right_reading = (
-                    classify_right_hand(
-                        assigned["Right"],
-                        aspect_ratio=aspect_ratio,
-                    )
-                    if ("Right" in assigned and not left_hand_only)
-                    else None
-                )
-
-                state = stabilizer.update(
-                    left_reading,
-                    right_reading,
-                    now_ms=float(ts_ms),
-                    volume_dynamic=vol_dynamic,
-                    filter_dynamic=flt_dynamic,
-                    left_hand_only=left_hand_only,
-                )
-
-                voiced = build_voiced_chord(
-                    key_index=key_index,
-                    degree=state.degree,
-                    quality=state.quality,
-                    voicing=state.voicing,
-                    octave_shift=state.octave_shift,
-                )
-
-                # 3. Deduplicated OSC chord & delta/rate-limited expression updates
-                if osc_bridge is not None:
-                    osc_bridge.send_chord(voiced.midi_notes)
-                    osc_bridge.update_expression(
-                        volume=state.volume,
-                        filter_cutoff=state.filter_cutoff,
-                        now_s=elapsed_s,
-                    )
-
-                # 4. Throttled console telemetry
-                expr_shifted = (
-                    abs(state.volume - last_logged_vol) >= 0.05
-                    or abs(state.filter_cutoff - last_logged_flt) >= 0.05
-                )
-                if voiced.midi_notes != last_logged_notes or (
-                    expr_shifted and (now_perf - last_console_t) >= CONSOLE_HEARTBEAT_S
-                ):
-                    print(
-                        f"[SYNTH] Key={voiced.key_name:<2} | {state.summary_text():<24} "
-                        f"({voiced.chord_symbol:<7} notes={list(voiced.midi_notes)}) | "
-                        f"vol={state.volume:.2f} flt={state.filter_cutoff:.2f}"
-                    )
-                    last_logged_notes = voiced.midi_notes
-                    last_logged_vol = state.volume
-                    last_logged_flt = state.filter_cutoff
-                    last_console_t = now_perf
-
-                # 5. Live preview HUD
-                _draw_phase4_hud(
-                    cropped_bgr,
-                    left=left_reading,
-                    right=right_reading,
-                    state=state,
-                    key_name=MUSICAL_KEYS[key_index],
-                    preset_index=preset_index,
-                    preset_name=PRESET_NAMES[preset_index],
-                    chord_symbol=voiced.chord_symbol,
-                    midi_notes=voiced.midi_notes,
-                    fps=fps_ema,
-                    left_hand_only=left_hand_only,
+            left_reading = (
+                classify_left_hand(
+                    assigned["Left"],
+                    aspect_ratio=aspect_ratio,
                     diatonic_lock=diatonic_lock,
-                    vol_dynamic=vol_dynamic,
-                    flt_dynamic=flt_dynamic,
-                    swap_hands=swap_hands,
+                    prev_quality=stabilizer.last_quality,
                 )
-                cv2.imshow(window_title, cropped_bgr)
+                if "Left" in assigned
+                else None
+            )
+            right_reading = (
+                classify_right_hand(
+                    assigned["Right"],
+                    aspect_ratio=aspect_ratio,
+                )
+                if ("Right" in assigned and not left_hand_only)
+                else None
+            )
 
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
-                    break
-                if key == ord("["):
+            raw_state = stabilizer.update(
+                left_reading,
+                right_reading,
+                now_ms=elapsed_s * 1000.0,
+                volume_dynamic=vol_dynamic,
+                filter_dynamic=flt_dynamic,
+                left_hand_only=left_hand_only,
+            )
+
+            effective_vol = (
+                clamp_unit(raw_state.volume * (master_volume / DEFAULT_FIXED_VOLUME))
+                if vol_dynamic
+                else master_volume
+            )
+            state = StabilizedGestureState(
+                degree=raw_state.degree,
+                quality=raw_state.quality,
+                voicing=raw_state.voicing,
+                octave_shift=raw_state.octave_shift,
+                volume=effective_vol,
+                filter_cutoff=raw_state.filter_cutoff,
+                left_present=raw_state.left_present,
+                right_present=raw_state.right_present,
+                in_grace_period=raw_state.in_grace_period,
+            )
+
+            if auto_dismiss_armed and ui_state.show_guide:
+                if state.degree is not None:
+                    if first_chord_since is None:
+                        first_chord_since = elapsed_s
+                    elif (elapsed_s - first_chord_since) >= 0.85:
+                        ui_state.show_guide = False
+                        auto_dismiss_armed = False
+                else:
+                    first_chord_since = None
+
+            voiced = build_voiced_chord(
+                key_index=key_index,
+                degree=state.degree,
+                quality=state.quality,
+                voicing=state.voicing,
+                octave_shift=state.octave_shift,
+            )
+
+            if osc_bridge is not None:
+                osc_bridge.send_chord(voiced.midi_notes)
+                osc_bridge.update_expression(
+                    volume=state.volume,
+                    filter_cutoff=state.filter_cutoff,
+                    now_s=elapsed_s,
+                )
+
+            if args.debug and voiced.midi_notes != last_logged_notes:
+                print(
+                    f"[DEBUG] Key={voiced.key_name} {state.summary_text()} "
+                    f"({voiced.chord_symbol}: {list(voiced.midi_notes)}) "
+                    f"vol={state.volume:.2f} flt={state.filter_cutoff:.2f}"
+                )
+                last_logged_notes = voiced.midi_notes
+
+            wave_samples = (
+                wave_receiver.poll_waveform()
+                if wave_receiver is not None
+                else np.zeros(128, dtype=np.float32)
+            )
+
+            visible_hands: dict[str, Sequence[Point2D]] = {}
+            if "Left" in assigned:
+                visible_hands["Left"] = assigned["Left"]
+            if "Right" in assigned and not left_hand_only:
+                visible_hands["Right"] = assigned["Right"]
+
+            hitboxes = hud.render_frame(
+                canvas,
+                hand_landmarks_by_side=visible_hands,
+                state=state,
+                voiced=voiced,
+                wave_samples=wave_samples,
+                preset_index=preset_index,
+                master_volume=master_volume,
+                left_hand_only=left_hand_only,
+                diatonic_lock=diatonic_lock,
+                vol_dynamic=vol_dynamic,
+                flt_dynamic=flt_dynamic,
+                ui=ui_state,
+                now_s=elapsed_s,
+                capture_fps=capture_fps,
+                render_fps=render_fps,
+                infer_fps=infer_fps,
+            )
+
+            cv2.imshow(window_title, canvas)
+
+            for cx, cy in ui_state.drain_clicks():
+                matched_action: str | None = None
+                for hb in hitboxes:
+                    if hb.action_id != "dismiss_guide" and hb.contains(cx, cy):
+                        matched_action = hb.action_id
+                        break
+                if matched_action is None:
+                    for hb in hitboxes:
+                        if hb.action_id == "dismiss_guide" and hb.contains(cx, cy):
+                            matched_action = "dismiss_guide"
+                            break
+
+                if matched_action == "key_prev":
                     key_index = step_key_index(key_index, -1)
-                    print(f"[KEY] Musical key -> {MUSICAL_KEYS[key_index]}")
-                elif key == ord("]"):
+                elif matched_action == "key_next":
                     key_index = step_key_index(key_index, +1)
-                    print(f"[KEY] Musical key -> {MUSICAL_KEYS[key_index]}")
-                elif ord("1") <= key <= ord("5"):
-                    preset_index = key - ord("1")
-                    if osc_bridge is not None:
-                        osc_bridge.send_preset(preset_index)
-                    print(
-                        f"[PRESET] [{preset_index + 1}] {PRESET_NAMES[preset_index]}"
-                    )
-                elif key == ord("m"):
+                elif matched_action == "toggle_mode":
                     left_hand_only = not left_hand_only
-                    print(
-                        f"[MODE] {'Left-Hand-Only (1-Hand)' if left_hand_only else 'Two-Handed (2-Hand)'}"
-                    )
-                elif key == ord("d"):
+                elif matched_action == "toggle_diatonic":
                     diatonic_lock = not diatonic_lock
-                    print(
-                        f"[TOGGLE] Diatonic scale lock: {'ON' if diatonic_lock else 'OFF'}"
-                    )
-                elif key == ord("v"):
+                elif matched_action == "vol_down":
+                    step_master_volume(-VOLUME_STEP, elapsed_s)
+                elif matched_action == "vol_up":
+                    step_master_volume(+VOLUME_STEP, elapsed_s)
+                elif matched_action == "toggle_vol":
                     vol_dynamic = not vol_dynamic
-                    print(
-                        f"[TOGGLE] Right-hand Volume: {'DYNAMIC' if vol_dynamic else 'FIXED'}"
-                    )
-                elif key == ord("f"):
+                    ui_state.volume_banner_until = elapsed_s + 1.8
+                elif matched_action == "toggle_flt":
                     flt_dynamic = not flt_dynamic
-                    print(
-                        f"[TOGGLE] Right-hand Filter: {'DYNAMIC' if flt_dynamic else 'FIXED'}"
-                    )
-                elif key == ord("h"):
-                    swap_hands = not swap_hands
-                    print(f"[TOGGLE] Swap Left/Right hands: {swap_hands}")
+                elif matched_action == "toggle_guide":
+                    ui_state.show_guide = not ui_state.show_guide
+                    auto_dismiss_armed = False
+                elif matched_action == "dismiss_guide":
+                    ui_state.show_guide = False
+                    auto_dismiss_armed = False
+                elif matched_action is not None and matched_action.startswith("preset_"):
+                    new_idx = int(matched_action.split("_", 1)[1])
+                    if 0 <= new_idx < len(PRESET_NAMES):
+                        preset_index = new_idx
+                        ui_state.preset_banner_until = elapsed_s + 2.2
+                        if osc_bridge is not None:
+                            osc_bridge.send_preset(preset_index)
 
-                if cv2.getWindowProperty(window_title, cv2.WND_PROP_VISIBLE) < 1:
-                    break
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            if key == ord("["):
+                key_index = step_key_index(key_index, -1)
+            elif key == ord("]"):
+                key_index = step_key_index(key_index, +1)
+            elif ord("1") <= key <= ord("7"):
+                preset_index = key - ord("1")
+                ui_state.preset_banner_until = elapsed_s + 2.2
+                if osc_bridge is not None:
+                    osc_bridge.send_preset(preset_index)
+            elif key in (ord("-"), ord("_")):
+                step_master_volume(-VOLUME_STEP, elapsed_s)
+            elif key in (ord("+"), ord("=")):
+                step_master_volume(+VOLUME_STEP, elapsed_s)
+            elif key == ord("m"):
+                left_hand_only = not left_hand_only
+            elif key == ord("d"):
+                diatonic_lock = not diatonic_lock
+            elif key == ord("v"):
+                vol_dynamic = not vol_dynamic
+                ui_state.volume_banner_until = elapsed_s + 1.8
+            elif key == ord("f"):
+                flt_dynamic = not flt_dynamic
+            elif key == ord("h"):
+                swap_hands = not swap_hands
+            elif key in (ord("?"), ord("/"), ord("g"), ord(" ")):
+                if key == ord(" ") and not ui_state.show_guide:
+                    pass
+                else:
+                    ui_state.show_guide = not ui_state.show_guide
+                    auto_dismiss_armed = False
+            elif key == ord("i"):
+                ui_state.show_inspector = not ui_state.show_inspector
+
+            if cv2.getWindowProperty(window_title, cv2.WND_PROP_VISIBLE) < 1:
+                break
+
+            spent = time.perf_counter() - loop_start
+            if spent < min_frame_dt:
+                time.sleep(min_frame_dt - spent)
     except KeyboardInterrupt:
-        print("\nInterrupted by Ctrl+C; sending /synth/panic and closing cleanly.")
+        pass
     finally:
         if osc_bridge is not None:
             osc_bridge.panic_and_close()
-        cap.release()
+        if wave_receiver is not None:
+            wave_receiver.close()
+        tracker.stop()
+        grabber.stop()
         cv2.destroyAllWindows()
 
     return 0

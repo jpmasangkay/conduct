@@ -3,23 +3,26 @@ mod filter;
 mod osc;
 
 use std::f32::consts::PI;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
+use rustysynth::SoundFont;
 
 use crate::engine::{
-    load_soundfont, resolve_soundfont_path, ChordEngine, MAX_CHORD_NOTES, PRESETS,
+    load_soundfont, resolve_soundfont_path, ChordEngine, EngineSnapshot, DEFAULT_CHORD_VELOCITY,
+    MAX_CHORD_NOTES, PRESETS,
 };
 use crate::filter::norm_to_cutoff_hz;
 use crate::osc::{
-    bind_localhost_udp, run_osc_listener_loop, spawn_waveform_sender_thread, SynthCommand,
+    bind_localhost_udp, poll_osc_socket_once, spawn_waveform_sender_thread, SynthCommand,
     WaveformDecimator, WaveformFrame, DEFAULT_OSC_IN_PORT, DEFAULT_WAVE_OUT_PORT, WAVE_SAMPLES,
 };
 
@@ -29,6 +32,8 @@ const COMMAND_RING_CAPACITY: usize = 256;
 const WAVEFORM_RING_CAPACITY: usize = 32;
 /// Explicit upper bound on commands drained in a single audio callback invocation.
 const MAX_COMMANDS_PER_CALLBACK: usize = 64;
+/// Cooldown between WASAPI output stream rebuild attempts when hardware is re-enumerating.
+const STREAM_REBUILD_COOLDOWN: Duration = Duration::from_millis(250);
 /// Upper bound on CLI tokens parsed.
 const MAX_CLI_ARGS: usize = 32;
 
@@ -45,7 +50,7 @@ struct CliOptions {
 fn parse_cli_args() -> Result<CliOptions, String> {
     let mut opts = CliOptions {
         test_progression: false,
-        preset_index: 0, // Default live preset: [0] Warm Synth (GM 89); --test-progression defaults to [1] unless overridden
+        preset_index: 0, // Default live preset: [0] Warm Synth (GM 89)
         osc_port: DEFAULT_OSC_IN_PORT,
         wave_port: DEFAULT_WAVE_OUT_PORT,
         soundfont_path: None,
@@ -63,10 +68,10 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             "--preset" => {
                 let raw = args
                     .next()
-                    .ok_or_else(|| "--preset requires an index in 0..=4".to_string())?;
+                    .ok_or_else(|| "--preset requires an index in 0..=6".to_string())?;
                 let idx: usize = raw
                     .parse()
-                    .map_err(|_| format!("Invalid --preset index '{raw}' (expected 0..=4)"))?;
+                    .map_err(|_| format!("Invalid --preset index '{raw}' (expected 0..=6)"))?;
                 if idx >= PRESETS.len() {
                     return Err(format!(
                         "--preset index {idx} out of range (expected 0..={})",
@@ -116,7 +121,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     }
 
     if opts.test_progression && !preset_explicitly_set {
-        opts.preset_index = 1; // Bright Synth highlights the progression's 250 Hz..6 kHz filter sweep
+        opts.preset_index = 1; // Electric Piano (Rhodes) showcases warm strum + filter sweep
     }
 
     Ok(opts)
@@ -128,26 +133,18 @@ fn print_usage() {
     println!("USAGE:");
     println!("  cargo run                                  # Live OSC daemon (127.0.0.1:9000 in, 127.0.0.1:9001 wave out)");
     println!("  cargo run -- --test-progression            # Self-test I -> V -> vi -> IV progression + filter sweep");
-    println!("  cargo run -- [--preset <0..4>] [--osc-port <u16>] [--wave-port <u16>] [--soundfont <path>]");
-    println!();
-    println!("OSC ENDPOINTS (127.0.0.1:9000):");
-    println!("  /synth/chord   [i32...]   Set active MIDI notes (empty list releases all)");
-    println!("  /synth/volume  f32        Set smoothed volume (0.0..=1.0)");
-    println!("  /synth/filter  f32        Set smoothed low-pass cutoff (0.0..=1.0 -> 250..6000 Hz)");
-    println!("  /synth/preset  i32        Select preset index (0..=4)");
-    println!("  /synth/panic              Immediate click-free mute");
-    println!();
-    println!("TELEMETRY OUT (127.0.0.1:9001):");
-    println!(
-        "  /vis/wave      f32[{}]    Downsampled mono waveform (~40 Hz)",
-        WAVE_SAMPLES
-    );
+    println!("  cargo run -- [--preset <0..6>] [--osc-port <u16>] [--wave-port <u16>] [--soundfont <path>]");
     println!();
     println!("PRESETS:");
     for spec in PRESETS {
         println!(
-            "  [{}] {:<13} (GM Bank {}, Program {:>2})",
-            spec.index, spec.name, spec.bank, spec.program
+            "  [{}] {:<15} (GM Bank {}, Program {:>2}, Trim {:.2}x{})",
+            spec.index,
+            spec.name,
+            spec.bank,
+            spec.program,
+            spec.gain_trim,
+            if spec.plucked { ", Strummed" } else { "" }
         );
     }
 }
@@ -170,7 +167,72 @@ fn drain_commands_lock_free(engine: &mut ChordEngine, cmd_rx: &mut Consumer<Synt
             SynthCommand::Preset(idx) => engine.set_preset(idx),
             SynthCommand::Volume(vol) => engine.set_volume(vol),
             SynthCommand::Filter(cutoff) => engine.set_filter(cutoff),
-            SynthCommand::Panic => engine.panic(),
+            SynthCommand::Panic | SynthCommand::Quit => engine.panic(),
+        }
+    }
+}
+
+/// Apply queued commands directly onto an `EngineSnapshot` while an invalidated audio device is mid-rebuild.
+fn drain_commands_into_snapshot(snap: &mut EngineSnapshot, cmd_rx: &mut Consumer<SynthCommand>) {
+    for _ in 0..MAX_COMMANDS_PER_CALLBACK {
+        let Ok(cmd) = cmd_rx.pop() else {
+            break;
+        };
+        match cmd {
+            SynthCommand::Chord {
+                notes,
+                len,
+                velocity,
+            } => {
+                let mut mask: u128 = 0;
+                let n = (len as usize).min(MAX_CHORD_NOTES);
+                if velocity > 0 {
+                    for &note in &notes[..n] {
+                        if (0..128).contains(&note) {
+                            mask |= 1u128 << (note as u32);
+                        }
+                    }
+                    if mask != 0 {
+                        snap.last_velocity = velocity.clamp(1, 127);
+                    }
+                }
+                snap.active_notes_mask = mask;
+            }
+            SynthCommand::Preset(idx) => snap.preset_index = idx.min(PRESETS.len() - 1),
+            SynthCommand::Volume(vol) => snap.target_volume = vol.clamp(0.0, 1.0),
+            SynthCommand::Filter(flt) => snap.target_filter = flt.clamp(0.0, 1.0),
+            SynthCommand::Panic | SynthCommand::Quit => snap.active_notes_mask = 0,
+        }
+    }
+}
+
+/// Returned to the control-plane supervisor ONLY when a `cpal::Stream` is dropped.
+struct CallbackEndpoints {
+    snapshot: EngineSnapshot,
+    cmd_rx: Consumer<SynthCommand>,
+    wave_tx: Producer<WaveformFrame>,
+}
+
+/// Owns `ChordEngine` + `rtrb` SPSC endpoints directly on the audio callback thread with
+/// zero steady-state locks or allocations; hands endpoints back to `handoff` solely on `Drop`.
+struct ActiveCallbackState {
+    engine: ChordEngine,
+    decimator: WaveformDecimator,
+    endpoints: Option<(Consumer<SynthCommand>, Producer<WaveformFrame>)>,
+    handoff: Arc<Mutex<Option<CallbackEndpoints>>>,
+}
+
+impl Drop for ActiveCallbackState {
+    fn drop(&mut self) {
+        if let Some((cmd_rx, wave_tx)) = self.endpoints.take() {
+            let snapshot = self.engine.snapshot();
+            if let Ok(mut guard) = self.handoff.lock() {
+                *guard = Some(CallbackEndpoints {
+                    snapshot,
+                    cmd_rx,
+                    wave_tx,
+                });
+            }
         }
     }
 }
@@ -178,9 +240,8 @@ fn drain_commands_lock_free(engine: &mut ChordEngine, cmd_rx: &mut Consumer<Synt
 fn build_typed_output_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    mut engine: ChordEngine,
-    mut cmd_rx: Consumer<SynthCommand>,
-    mut wave_tx: Producer<WaveformFrame>,
+    mut state: ActiveCallbackState,
+    invalidated_flag: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -188,33 +249,45 @@ where
     let channels = config.channels as usize;
     assert!(channels >= 1, "output stream must have at least 1 channel");
 
-    let mut decimator = WaveformDecimator::new(config.sample_rate);
-    let err_fn = |err| {
-        eprintln!("[audio-engine] Audio output stream error: {err}");
+    let err_fn = move |err| {
+        if !invalidated_flag.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[audio-engine] Output stream interrupted ({err}); scheduling automatic WASAPI rebuild..."
+            );
+        }
     };
 
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                drain_commands_lock_free(&mut engine, &mut cmd_rx);
+                let Some((cmd_rx, wave_tx)) = state.endpoints.as_mut() else {
+                    for s in data.iter_mut() {
+                        *s = Sample::EQUILIBRIUM;
+                    }
+                    return;
+                };
+
+                drain_commands_lock_free(&mut state.engine, cmd_rx);
 
                 let frames = data.len() / channels;
-                engine.render_frames_with(frames, |frame_idx, left, right| {
-                    decimator.push_stereo_sample(left, right, &mut wave_tx);
+                state
+                    .engine
+                    .render_frames_with(frames, |frame_idx, left, right| {
+                        state.decimator.push_stereo_sample(left, right, wave_tx);
 
-                    let base = frame_idx * channels;
-                    if channels == 1 {
-                        let mono = 0.5 * (left + right);
-                        data[base] = T::from_sample(mono);
-                    } else {
-                        data[base] = T::from_sample(left);
-                        data[base + 1] = T::from_sample(right);
-                        for ch in 2..channels {
-                            data[base + ch] = Sample::EQUILIBRIUM;
+                        let base = frame_idx * channels;
+                        if channels == 1 {
+                            let mono = 0.5 * (left + right);
+                            data[base] = T::from_sample(mono);
+                        } else {
+                            data[base] = T::from_sample(left);
+                            data[base + 1] = T::from_sample(right);
+                            for ch in 2..channels {
+                                data[base + ch] = Sample::EQUILIBRIUM;
+                            }
                         }
-                    }
-                });
+                    });
             },
             err_fn,
             None,
@@ -234,57 +307,195 @@ fn open_default_output_device() -> Result<(cpal::Device, cpal::SupportedStreamCo
     Ok((device, supported_config))
 }
 
-fn start_audio_output(
-    device: &cpal::Device,
-    supported_config: cpal::SupportedStreamConfig,
-    engine: ChordEngine,
-    cmd_rx: Consumer<SynthCommand>,
-    wave_tx: Producer<WaveformFrame>,
-) -> Result<Stream, String> {
-    let device_label = device.to_string();
-    let sample_format = supported_config.sample_format();
-    let config: StreamConfig = supported_config.into();
+/// Manages the active WASAPI output stream and rebuilds it automatically if Windows invalidates
+/// the endpoint (e.g. webcam mic activation, headset hot-plug, or sample-rate change).
+struct OutputStreamSupervisor {
+    soundfont: Arc<SoundFont>,
+    stream: Option<Stream>,
+    parked: Option<CallbackEndpoints>,
+    handoff: Arc<Mutex<Option<CallbackEndpoints>>>,
+    invalidated: Arc<AtomicBool>,
+    last_rebuild_attempt: Instant,
+    sample_rate: u32,
+}
 
-    assert_eq!(
-        config.sample_rate,
-        engine.sample_rate(),
-        "ChordEngine sample rate must match output device sample rate"
-    );
+impl OutputStreamSupervisor {
+    fn start_initial(
+        soundfont: Arc<SoundFont>,
+        preset_index: usize,
+        cmd_rx: Consumer<SynthCommand>,
+        wave_tx: Producer<WaveformFrame>,
+    ) -> Result<(Self, String, u32, u16, SampleFormat), String> {
+        let (device, supported_config) = open_default_output_device()?;
+        let device_name = device.to_string();
+        let sample_rate = supported_config.sample_rate();
+        let channels = supported_config.channels();
+        let sample_format = supported_config.sample_format();
 
-    let stream = match sample_format {
-        SampleFormat::F32 => {
-            build_typed_output_stream::<f32>(device, config, engine, cmd_rx, wave_tx)?
-        }
-        SampleFormat::I16 => {
-            build_typed_output_stream::<i16>(device, config, engine, cmd_rx, wave_tx)?
-        }
-        SampleFormat::U16 => {
-            build_typed_output_stream::<u16>(device, config, engine, cmd_rx, wave_tx)?
-        }
-        SampleFormat::I32 => {
-            build_typed_output_stream::<i32>(device, config, engine, cmd_rx, wave_tx)?
-        }
-        SampleFormat::F64 => {
-            build_typed_output_stream::<f64>(device, config, engine, cmd_rx, wave_tx)?
-        }
-        SampleFormat::I8 => {
-            build_typed_output_stream::<i8>(device, config, engine, cmd_rx, wave_tx)?
-        }
-        SampleFormat::U8 => {
-            build_typed_output_stream::<u8>(device, config, engine, cmd_rx, wave_tx)?
-        }
-        other => {
-            return Err(format!(
-                "Unsupported output sample format '{other}' on device '{device_label}'"
-            ));
-        }
-    };
+        let mut engine = ChordEngine::new(&soundfont, sample_rate)?;
+        engine.set_preset(preset_index);
 
-    stream
-        .play()
-        .map_err(|e| format!("Failed starting audio playback stream: {e}"))?;
+        let handoff = Arc::new(Mutex::new(None));
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let state = ActiveCallbackState {
+            engine,
+            decimator: WaveformDecimator::new(sample_rate),
+            endpoints: Some((cmd_rx, wave_tx)),
+            handoff: Arc::clone(&handoff),
+        };
 
-    Ok(stream)
+        let stream = Self::spawn_stream_for_device(
+            &device,
+            supported_config,
+            state,
+            Arc::clone(&invalidated),
+        )?;
+
+        Ok((
+            Self {
+                soundfont,
+                stream: Some(stream),
+                parked: None,
+                handoff,
+                invalidated,
+                last_rebuild_attempt: Instant::now(),
+                sample_rate,
+            },
+            device_name,
+            sample_rate,
+            channels,
+            sample_format,
+        ))
+    }
+
+    fn spawn_stream_for_device(
+        device: &cpal::Device,
+        supported_config: cpal::SupportedStreamConfig,
+        state: ActiveCallbackState,
+        invalidated: Arc<AtomicBool>,
+    ) -> Result<Stream, String> {
+        let device_label = device.to_string();
+        let sample_format = supported_config.sample_format();
+        let config: StreamConfig = supported_config.into();
+
+        assert_eq!(
+            config.sample_rate,
+            state.engine.sample_rate(),
+            "ChordEngine sample rate must match output device sample rate"
+        );
+
+        let stream = match sample_format {
+            SampleFormat::F32 => {
+                build_typed_output_stream::<f32>(device, config, state, invalidated)?
+            }
+            SampleFormat::I16 => {
+                build_typed_output_stream::<i16>(device, config, state, invalidated)?
+            }
+            SampleFormat::U16 => {
+                build_typed_output_stream::<u16>(device, config, state, invalidated)?
+            }
+            SampleFormat::I32 => {
+                build_typed_output_stream::<i32>(device, config, state, invalidated)?
+            }
+            SampleFormat::F64 => {
+                build_typed_output_stream::<f64>(device, config, state, invalidated)?
+            }
+            SampleFormat::I8 => {
+                build_typed_output_stream::<i8>(device, config, state, invalidated)?
+            }
+            SampleFormat::U8 => {
+                build_typed_output_stream::<u8>(device, config, state, invalidated)?
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported output sample format '{other}' on device '{device_label}'"
+                ));
+            }
+        };
+
+        stream
+            .play()
+            .map_err(|e| format!("Failed starting audio playback stream: {e}"))?;
+        Ok(stream)
+    }
+
+    /// Check whether WASAPI invalidated the stream and transparently rebuild it if needed.
+    fn maintain(&mut self) {
+        if self.stream.is_some() && !self.invalidated.load(Ordering::Acquire) {
+            return;
+        }
+
+        // 1. Tear down invalidated stream so `ActiveCallbackState::drop` returns SPSC endpoints.
+        if let Some(dead_stream) = self.stream.take() {
+            drop(dead_stream);
+            if let Ok(mut guard) = self.handoff.lock() {
+                self.parked = guard.take();
+            }
+        }
+
+        // Keep command ring drained into snapshot even while waiting on device re-enumeration!
+        if let Some(ref mut endpoints) = self.parked {
+            drain_commands_into_snapshot(&mut endpoints.snapshot, &mut endpoints.cmd_rx);
+        } else {
+            return;
+        }
+
+        if self.last_rebuild_attempt.elapsed() < STREAM_REBUILD_COOLDOWN {
+            return;
+        }
+        self.last_rebuild_attempt = Instant::now();
+
+        let Ok((device, supported_config)) = open_default_output_device() else {
+            return;
+        };
+        let new_rate = supported_config.sample_rate();
+        let Ok(mut new_engine) = ChordEngine::new(&self.soundfont, new_rate) else {
+            return;
+        };
+
+        let Some(endpoints) = self.parked.take() else {
+            return;
+        };
+        new_engine.restore_snapshot(endpoints.snapshot);
+        self.invalidated.store(false, Ordering::Release);
+
+        let state = ActiveCallbackState {
+            engine: new_engine,
+            decimator: WaveformDecimator::new(new_rate),
+            endpoints: Some((endpoints.cmd_rx, endpoints.wave_tx)),
+            handoff: Arc::clone(&self.handoff),
+        };
+
+        let device_name = device.to_string();
+        match Self::spawn_stream_for_device(
+            &device,
+            supported_config,
+            state,
+            Arc::clone(&self.invalidated),
+        ) {
+            Ok(rebuilt_stream) => {
+                self.sample_rate = new_rate;
+                self.stream = Some(rebuilt_stream);
+                eprintln!(
+                    "[audio-engine] Rebuilt output stream cleanly on '{device_name}' ({new_rate} Hz)."
+                );
+            }
+            Err(err) => {
+                // `state` was dropped on error, returning endpoints to `self.handoff`.
+                if let Ok(mut guard) = self.handoff.lock() {
+                    self.parked = guard.take();
+                }
+                eprintln!("[audio-engine] Rebuild attempt deferred ({err}); will retry...");
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.pause();
+            drop(stream);
+        }
+    }
 }
 
 struct ProgressionStep {
@@ -314,11 +525,9 @@ fn push_cmd_with_retry(
     Err("Timed out pushing SynthCommand to full ring buffer".to_string())
 }
 
-/// Run a smooth `I -> V -> vi -> IV` progression in C Major with shared-tone voice leading
-/// and continuous low-pass filter movement (~250 Hz <-> ~6000 Hz), respecting `Ctrl+C`.
 fn run_test_progression(
     cmd_tx: &mut Producer<SynthCommand>,
-    sample_rate: u32,
+    supervisor: &mut OutputStreamSupervisor,
     preset_index: usize,
     running: &Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -357,13 +566,13 @@ fn run_test_progression(
         },
     ];
 
-    const TICKS_PER_CHORD: u32 = 90; // 90 * 20 ms = 1.80s per chord
+    const TICKS_PER_CHORD: u32 = 90;
     const TICK_DURATION: Duration = Duration::from_millis(20);
-    const RELEASE_TAIL_TICKS: u32 = 60; // 60 * 20 ms = 1.20s smooth release tail
+    const RELEASE_TAIL_TICKS: u32 = 60;
 
     let preset = PRESETS[preset_index];
     push_cmd_with_retry(cmd_tx, SynthCommand::Preset(preset_index))?;
-    push_cmd_with_retry(cmd_tx, SynthCommand::Volume(0.82))?;
+    push_cmd_with_retry(cmd_tx, SynthCommand::Volume(0.75))?;
     push_cmd_with_retry(cmd_tx, SynthCommand::Filter(PROGRESSION[0].filter_start))?;
     thread::sleep(Duration::from_millis(25));
 
@@ -372,11 +581,12 @@ fn run_test_progression(
         preset.index, preset.name, preset.program
     );
 
-    let sr_f32 = sample_rate as f32;
     'progression: for (idx, step) in PROGRESSION.iter().enumerate() {
         if !running.load(Ordering::Relaxed) {
             break;
         }
+        supervisor.maintain();
+        let sr_f32 = supervisor.sample_rate as f32;
         println!(
             "  [{}/{}] {:<3} ({:<7}) notes={:?} | filter sweep {:.0} Hz -> {:.0} Hz -> {:.0} Hz",
             idx + 1,
@@ -389,12 +599,13 @@ fn run_test_progression(
             norm_to_cutoff_hz(step.filter_end, sr_f32),
         );
 
-        push_cmd_with_retry(cmd_tx, SynthCommand::chord(step.notes, 98))?;
+        push_cmd_with_retry(cmd_tx, SynthCommand::chord(step.notes, DEFAULT_CHORD_VELOCITY))?;
 
         for tick in 0..TICKS_PER_CHORD {
             if !running.load(Ordering::Relaxed) {
                 break 'progression;
             }
+            supervisor.maintain();
             let phase = (tick as f32) / ((TICKS_PER_CHORD - 1) as f32);
             let cutoff_norm = if phase <= 0.5 {
                 let u = phase * 2.0;
@@ -417,8 +628,9 @@ fn run_test_progression(
             if !running.load(Ordering::Relaxed) {
                 break;
             }
+            supervisor.maintain();
             let progress = (tick as f32) / (RELEASE_TAIL_TICKS as f32);
-            let vol = 0.82 * (1.0 - progress);
+            let vol = 0.75 * (1.0 - progress);
             push_cmd_with_retry(cmd_tx, SynthCommand::Volume(vol))?;
             thread::sleep(TICK_DURATION);
         }
@@ -450,11 +662,7 @@ fn run() -> Result<(), String> {
     let sf_path = resolve_soundfont_path(opts.soundfont_path.as_deref())?;
     let soundfont = load_soundfont(&sf_path)?;
 
-    let (device, supported_config) = open_default_output_device()?;
-    let sample_rate = supported_config.sample_rate();
-
-    // Bind OSC UDP socket upfront (when running live daemon mode) so port conflicts fail fast
-    // before starting the WASAPI audio output stream.
+    // Bind OSC UDP socket upfront so port conflicts fail fast before starting WASAPI.
     let osc_socket = if opts.test_progression {
         None
     } else {
@@ -463,46 +671,48 @@ fn run() -> Result<(), String> {
 
     let running = install_ctrlc_handler()?;
 
-    let mut engine = ChordEngine::new(&soundfont, sample_rate)?;
-    engine.set_preset(opts.preset_index);
-
     let (mut cmd_tx, cmd_rx) = RingBuffer::<SynthCommand>::new(COMMAND_RING_CAPACITY);
     let (wave_tx, wave_rx) = RingBuffer::<WaveformFrame>::new(WAVEFORM_RING_CAPACITY);
 
     let wave_thread =
         spawn_waveform_sender_thread(wave_rx, opts.wave_port, Arc::clone(&running))?;
-    let stream = start_audio_output(&device, supported_config, engine, cmd_rx, wave_tx)?;
+    let (mut supervisor, device_name, sample_rate, channels, sample_format) =
+        OutputStreamSupervisor::start_initial(soundfont, opts.preset_index, cmd_rx, wave_tx)?;
 
     println!(
         "gesture-synth audio-engine v{} | device='{}' | rate={} Hz | channels={} | format={} | preset='{}' | sf2='{}'",
         env!("CARGO_PKG_VERSION"),
-        device,
+        device_name,
         sample_rate,
-        supported_config.channels(),
-        supported_config.sample_format(),
+        channels,
+        sample_format,
         PRESETS[opts.preset_index].name,
         sf_path.display()
     );
 
     let run_result = if let Some(socket) = osc_socket {
         println!(
-            "OSC bridge ready: listening on 127.0.0.1:{} -> streaming /vis/wave ({} floats @ ~40 Hz) to 127.0.0.1:{}. Press Ctrl+C to stop.",
+            "[READY] OSC listening on 127.0.0.1:{} | /vis/wave ({} floats @ ~40 Hz) -> 127.0.0.1:{}",
             opts.osc_port, WAVE_SAMPLES, opts.wave_port
         );
-        run_osc_listener_loop(socket, &mut cmd_tx, &running);
-        println!("\nShutting down audio engine cleanly...");
+        let _ = io::stdout().flush();
+
+        while running.load(Ordering::Relaxed) {
+            poll_osc_socket_once(&socket, &mut cmd_tx, &running);
+            supervisor.maintain();
+        }
+
         let _ = cmd_tx.push(SynthCommand::Panic);
         thread::sleep(Duration::from_millis(25));
         Ok(())
     } else {
-        let res = run_test_progression(&mut cmd_tx, sample_rate, opts.preset_index, &running);
+        let res = run_test_progression(&mut cmd_tx, &mut supervisor, opts.preset_index, &running);
         running.store(false, Ordering::SeqCst);
         res
     };
 
     let _ = wave_thread.join();
-    let _ = stream.pause();
-    drop(stream);
+    supervisor.shutdown();
     run_result
 }
 

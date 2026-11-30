@@ -8,7 +8,7 @@ use std::time::Duration;
 use rosc::{decoder, encoder, OscMessage, OscPacket, OscType};
 use rtrb::{Consumer, Producer};
 
-use crate::engine::{MAX_CHORD_NOTES, PRESETS};
+use crate::engine::{DEFAULT_CHORD_VELOCITY, MAX_CHORD_NOTES, PRESETS};
 use crate::filter::sanitize_unit;
 
 /// Localhost-only inbound OSC command port (`127.0.0.1:9000`).
@@ -25,8 +25,6 @@ const MAX_UDP_PACKET_BYTES: usize = 2048;
 const MAX_OSC_BUNDLE_DEPTH: usize = 4;
 /// Explicit cap on OSC messages processed from a single UDP datagram.
 const MAX_MESSAGES_PER_DATAGRAM: usize = 32;
-/// Default MIDI velocity for `/synth/chord` messages.
-const DEFAULT_OSC_CHORD_VELOCITY: i32 = 98;
 
 /// Copy-only command pushed across the lock-free `rtrb` SPSC ring buffer to the audio callback.
 /// Contains zero heap pointers so neither pushing nor popping ever touches the global allocator.
@@ -41,6 +39,7 @@ pub enum SynthCommand {
     Volume(f32),
     Filter(f32),
     Panic,
+    Quit,
 }
 
 impl SynthCommand {
@@ -163,7 +162,7 @@ pub fn parse_osc_message(msg: &OscMessage) -> Result<SynthCommand, String> {
             let velocity = if count == 0 {
                 0
             } else {
-                DEFAULT_OSC_CHORD_VELOCITY
+                DEFAULT_CHORD_VELOCITY
             };
             assert!(count <= MAX_CHORD_NOTES);
             Ok(SynthCommand::Chord {
@@ -193,7 +192,8 @@ pub fn parse_osc_message(msg: &OscMessage) -> Result<SynthCommand, String> {
                     .map_err(|_| format!("/synth/preset index out of range: {i}"))?,
                 ref other => {
                     return Err(format!(
-                        "/synth/preset expected int32 in 0..=4, got {other:?}"
+                        "/synth/preset expected int32 in 0..={}, got {other:?}",
+                        PRESETS.len() - 1
                     ));
                 }
             };
@@ -213,6 +213,15 @@ pub fn parse_osc_message(msg: &OscMessage) -> Result<SynthCommand, String> {
                 ));
             }
             Ok(SynthCommand::Panic)
+        }
+        "/synth/quit" => {
+            if !msg.args.is_empty() {
+                return Err(format!(
+                    "/synth/quit expected 0 arguments, got {}",
+                    msg.args.len()
+                ));
+            }
+            Ok(SynthCommand::Quit)
         }
         unknown => Err(format!("Unsupported OSC address '{unknown}'")),
     }
@@ -298,52 +307,56 @@ pub fn bind_localhost_udp(port: u16) -> Result<UdpSocket, String> {
     let socket = UdpSocket::bind(bind_addr)
         .map_err(|e| format!("Failed binding UDP socket to {bind_addr}: {e}"))?;
     socket
-        .set_read_timeout(Some(Duration::from_millis(50)))
+        .set_read_timeout(Some(Duration::from_millis(25)))
         .map_err(|e| format!("Failed configuring read timeout on {bind_addr}: {e}"))?;
     Ok(socket)
 }
 
-/// Run the inbound OSC listener loop on the current thread until `running` becomes `false`.
-pub fn run_osc_listener_loop(
-    socket: UdpSocket,
+/// Poll `socket` for one read window (waking immediately on packet arrival, or after 25 ms timeout
+/// so the supervisor loop can check `running` and `stream_invalidated`).
+pub fn poll_osc_socket_once(
+    socket: &UdpSocket,
     cmd_tx: &mut Producer<SynthCommand>,
-    running: &Arc<AtomicBool>,
+    running: &AtomicBool,
 ) {
     let mut recv_buf = [0u8; MAX_UDP_PACKET_BYTES];
     let mut parsed_cmds: [Option<SynthCommand>; MAX_MESSAGES_PER_DATAGRAM] =
         [None; MAX_MESSAGES_PER_DATAGRAM];
 
-    while running.load(Ordering::Relaxed) {
-        match socket.recv_from(&mut recv_buf) {
-            Ok((len, src_addr)) => {
-                if !src_addr.ip().is_loopback() {
-                    continue;
-                }
-                let slice = &recv_buf[..len.min(MAX_UDP_PACKET_BYTES)];
-                match decode_datagram_commands(slice, &mut parsed_cmds) {
-                    Ok(count) => {
-                        for item in parsed_cmds.iter_mut().take(count) {
-                            if let Some(cmd) = item.take() {
+    match socket.recv_from(&mut recv_buf) {
+        Ok((len, src_addr)) => {
+            if !src_addr.ip().is_loopback() {
+                return;
+            }
+            let slice = &recv_buf[..len.min(MAX_UDP_PACKET_BYTES)];
+            match decode_datagram_commands(slice, &mut parsed_cmds) {
+                Ok(count) => {
+                    for item in parsed_cmds.iter_mut().take(count) {
+                        if let Some(cmd) = item.take() {
+                            if cmd == SynthCommand::Quit {
+                                let _ = cmd_tx.push(SynthCommand::Panic);
+                                running.store(false, Ordering::SeqCst);
+                            } else {
                                 let _ = cmd_tx.push(cmd);
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("[osc-in] Ignored invalid packet: {err}");
-                    }
+                }
+                Err(err) => {
+                    eprintln!("[osc-in] Ignored invalid packet: {err}");
                 }
             }
-            Err(err) => match err.kind() {
-                ErrorKind::WouldBlock
-                | ErrorKind::TimedOut
-                | ErrorKind::ConnectionReset
-                | ErrorKind::Interrupted => continue,
-                other => {
-                    eprintln!("[osc-in] Socket receive error ({other}): {err}");
-                    thread::sleep(Duration::from_millis(10));
-                }
-            },
         }
+        Err(err) => match err.kind() {
+            ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted => {}
+            other => {
+                eprintln!("[osc-in] Socket receive error ({other}): {err}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        },
     }
 }
 
@@ -435,7 +448,7 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(
             out[0],
-            Some(SynthCommand::chord(&[60, 64, 67], DEFAULT_OSC_CHORD_VELOCITY))
+            Some(SynthCommand::chord(&[60, 64, 67], DEFAULT_CHORD_VELOCITY))
         );
 
         // Empty /synth/chord => release all (velocity 0, len 0)

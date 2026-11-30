@@ -197,10 +197,11 @@ class HarmonyAndOscTests(unittest.TestCase):
             aspect_ratio=ASPECT,
         )
 
-        # Drive volume low with right hand near bottom of screen
+        # Drive volume low with right hand near bottom of screen -> clamped cleanly to forgiving 0.35 floor
         for t in (0.0, 33.0, 66.0):
             s = stab.update(left_i, quiet_right, now_ms=t)
-        self.assertLess(s.volume, 0.15)
+        self.assertGreaterEqual(s.volume, 0.35)
+        self.assertLessEqual(s.volume, 0.42)
         self.assertEqual(s.voicing, "1st Inv")
 
         # Toggle 1-Hand Mode -> immediate audible fallback (0.80) + Root triad
