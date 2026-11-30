@@ -261,8 +261,11 @@ def build_voiced_chord(
     )
 
 
+OscArgPayload = int | float | list[int]
+
+
 class OscSenderProtocol(Protocol):
-    def send_message(self, address: str, value: object) -> None: ...
+    def send_message(self, address: str, value: OscArgPayload) -> None: ...
 
 
 class SynthOscBridge:
@@ -317,13 +320,13 @@ class SynthOscBridge:
             )
         if self._closed or preset_index == self._last_preset:
             return False
-        self._sender.send_message("/synth/preset", int(preset_index))
+        self._sender.send_message("/synth/preset", preset_index)
         self._last_preset = preset_index
         return True
 
     def send_chord(self, midi_notes: Sequence[int]) -> bool:
         """Send `/synth/chord` only when the active MIDI note tuple actually changes."""
-        clean_tuple = tuple(int(n) for n in midi_notes if 0 <= int(n) <= 127)
+        clean_tuple = tuple(n for n in midi_notes if 0 <= n <= 127)
         if self._closed or clean_tuple == self._last_notes:
             return False
         self._sender.send_message("/synth/chord", list(clean_tuple))

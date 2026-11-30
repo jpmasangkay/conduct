@@ -1,0 +1,4 @@
+python-interpreter-path = "vision/.venv/Scripts/python.exe"
+search-path = [".", "scripts"]
+project-includes = ["run.py", "vision", "scripts", "tests"]
+project-excludes = ["vision/.venv", "build", "dist", "audio-engine/target", "**/__pycache__"]

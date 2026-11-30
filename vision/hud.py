@@ -62,7 +62,7 @@ class WaveOscReceiver:
         self._sock.setblocking(False)
         assert self._sock.getsockname()[0] == LOCALHOST
 
-        self._smoothed = np.zeros(WAVE_EXPECTED_SAMPLES, dtype=np.float32)
+        self._smoothed: np.ndarray = np.zeros(WAVE_EXPECTED_SAMPLES, dtype=np.float32)
         self._closed = False
         self.packets_received: int = 0
 
@@ -91,9 +91,11 @@ class WaveOscReceiver:
                     0.0, 1.0, num=WAVE_EXPECTED_SAMPLES, dtype=np.float32
                 )
                 latest = np.interp(x_dst, x_src, latest).astype(np.float32)
-            self._smoothed = 0.62 * latest + 0.38 * self._smoothed
+            self._smoothed = (
+                np.float32(0.62) * latest + np.float32(0.38) * self._smoothed
+            )
         else:
-            self._smoothed *= 0.90
+            self._smoothed *= np.float32(0.90)
 
         return self._smoothed
 
@@ -392,13 +394,13 @@ class GestureSynthHud:
         d0 = ImageDraw.Draw(dummy)
         bbox = d0.textbbox((0, 0), text, font=font)
         pad = 8 if shadow else 3
-        tw = max(4, (bbox[2] - bbox[0]) + pad * 2)
-        th = max(4, (bbox[3] - bbox[1]) + pad * 2)
+        tw = max(4, round(bbox[2] - bbox[0]) + pad * 2)
+        th = max(4, round(bbox[3] - bbox[1]) + pad * 2)
 
         img = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        ox = pad - bbox[0]
-        oy = pad - bbox[1]
+        ox = pad - round(bbox[0])
+        oy = pad - round(bbox[1])
 
         if shadow:
             shadow_alpha = min(190, int(rgba[3] * 0.72))
@@ -534,8 +536,8 @@ class GestureSynthHud:
             self._smoothed_hands[side] = curr
 
             for px_f, py_f in curr:
-                cx = int(round(float(px_f)))
-                cy = int(round(float(py_f)))
+                cx = round(float(px_f))
+                cy = round(float(py_f))
                 x0 = max(0, cx - rad)
                 y0 = max(0, cy - rad)
                 x1 = min(w, cx + rad + 1)
@@ -784,7 +786,7 @@ class GestureSynthHud:
         )
 
         # Live Volume group: [-] [Vol 75% / Hand Y] [+]
-        vol_pct = int(round(clamp_unit(master_volume) * 100.0))
+        vol_pct = round(clamp_unit(master_volume) * 100.0)
         if vol_dynamic and not show_vol_toast:
             vol_label = "Vol: Hand Y"
         elif vol_dynamic and show_vol_toast:
@@ -952,7 +954,7 @@ class GestureSynthHud:
             my0 = meter_y + m_idx * 8
             _blit_bgra_sprite(canvas, bg_track, mx0, my0)
             # Quantize width to 2 px increments so pill sprite cache stays tiny
-            fill_w = max(4, min(meter_w, int(round((meter_w * val) / 2.0)) * 2))
+            fill_w = max(4, min(meter_w, round((meter_w * val) / 2.0) * 2))
             fg_bar = self._get_pill_bgra(
                 fill_w, 4, fill_bgr=fill_bgr, alpha_u8=225, border_rgba=None, radius=2
             )
@@ -1071,7 +1073,7 @@ class GestureSynthHud:
         midi_notes: tuple[int, ...],
     ) -> None:
         notes_txt = ",".join(str(n) for n in midi_notes) if midi_notes else "-"
-        vol_pct = int(round(clamp_unit(master_volume) * 100.0))
+        vol_pct = round(clamp_unit(master_volume) * 100.0)
         info = (
             f"Render {render_fps:4.0f} fps  \u00b7  Camera {capture_fps:4.0f} fps  \u00b7  "
             f"Track {infer_fps:4.0f} fps  \u00b7  Vol {vol_pct}%  \u00b7  MIDI [{notes_txt}]"

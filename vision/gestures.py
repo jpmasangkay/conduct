@@ -14,6 +14,7 @@ Phase 5 architecture:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Generator, Sequence
 import contextlib
 from dataclasses import dataclass
 import math
@@ -22,7 +23,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Iterator, Literal, Sequence
+from typing import Literal
 
 # Silence C++ TensorFlow Lite / MediaPipe / absl stderr chatter before importing mediapipe
 os.environ.setdefault("GLOG_minloglevel", "2")
@@ -68,7 +69,7 @@ DIATONIC_MAJOR_DEGREES: frozenset[str] = frozenset({"I", "IV", "V"})
 
 
 @contextlib.contextmanager
-def _maybe_silence_c_stderr(enabled: bool) -> Iterator[None]:
+def _maybe_silence_c_stderr(enabled: bool) -> Generator[None, None, None]:
     """Suppress C++ native TFLite/MediaPipe init warnings on fd 2 unless `--debug` or `--noconsole`."""
     if not enabled or getattr(sys, "frozen", False):
         yield
@@ -703,7 +704,7 @@ def open_webcam(
 ) -> cv2.VideoCapture:
     """Open webcam at 25-30+ FPS: tries `CAP_DSHOW` MJPG 720p, falls back to 640x480@30 or `CAP_MSMF` if capped < 20 FPS."""
     assert 0 <= camera_index <= MAX_CLI_CAMERA_INDEX
-    mjpg = float(cv2.VideoWriter_fourcc(*"MJPG"))
+    mjpg = float(cv2.VideoWriter.fourcc(*"MJPG"))
 
     attempts: list[tuple[str, int | None, int, int]] = []
     if os.name == "nt":
