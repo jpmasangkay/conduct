@@ -1,0 +1,69 @@
+# =============================================================================
+# Conduct (gesture-synth) — Root .gitignore
+# =============================================================================
+
+# Downloaded binary assets (SoundFont + MediaPipe model)
+assets/*
+!assets/.gitkeep
+*.sf2
+*.task
+*.part
+
+# Rust build artifacts & debug/profiling output
+# (Cargo.lock is intentionally tracked for the audio-engine binary crate)
+target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# Python virtual environments, bytecode, caches & packaging
+.venv/
+venv/
+env/
+ENV/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+.installed.cfg
+*.egg
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Environment variables & local secrets
+.env
+.env.*
+!.env.example
+
+# Logs & temporary files
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# OS-generated metadata
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editor & IDE settings
+.vscode/
+.idea/
+*.iml
+.fleet/
+.zed/
+*.sublime-project
+*.sublime-workspace

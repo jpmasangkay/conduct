@@ -1,0 +1,8 @@
+[package]
+name = "audio-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Low-latency polyphonic SoundFont audio engine for Two-Handed Webcam Chord Gesture Synth"
+publish = false
+
+[dependencies]

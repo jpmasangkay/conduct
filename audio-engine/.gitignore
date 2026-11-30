@@ -1,0 +1,6 @@
+# Rust build artifacts & debug/profiling output
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
